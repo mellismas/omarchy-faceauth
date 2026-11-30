@@ -1,0 +1,13 @@
+# TODO
+
+Follow-ups recorded from code review. Each entry says whether it has been verified.
+
+## pull-request-target-default-policy
+
+Status: unverified.
+
+GitHub enforces a default policy for `pull_request_target` on affected public repositories from 2026-12-02, unless a repository event policy applies ([GitHub docs](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)). Claude Review starts from `pull_request_target`, so automatic reviews could stop running here.
+
+On 2026-11-30 the owner added an Actions event policy that covers only `.github/workflows/claude-review.yml` and allows its own three triggers: `pull_request_target`, `workflow_run`, and `workflow_dispatch`.
+
+To close this entry, check the first automatic Claude Review after 2026-12-02. If it ran, the policy works and this entry can go. If GitHub skipped or blocked it, record the run and what GitHub reported.
