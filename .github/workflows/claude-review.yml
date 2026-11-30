@@ -1,21 +1,39 @@
-# Automated PR review by Claude, billed to the Claude subscription via
+# Automated PR review by Claude Opus, billed to the Claude subscription via
 # CLAUDE_CODE_OAUTH_TOKEN (generated with `claude setup-token`). Reviews once
-# when a PR into main opens, is reopened, or leaves draft. PRs that Mike's
-# account opens into any other branch are reviewed through Claude Review
+# when a PR into main opens, is reopened, or leaves draft. PRs that the
+# owner's account opens into any other branch are reviewed through Claude Review
 # Signal (claude-review-signal.yml) on the same events. The signal can't
 # fire when neither branch carries the signal file, or when the PR opens with
 # merge conflicts (GitHub runs no pull_request workflow then); fix the
-# branch, then close and reopen the PR. Any PR can also be reviewed on demand:
+# branch, then close and reopen the PR. Pushes to an open PR are not
+# re-reviewed, and a review whose PR moved while it ran posts nothing and
+# fails. Review a new head, or any PR, on demand:
 #   gh workflow run claude-review.yml -f pr=<number>
-# Pushes to an open PR are not re-reviewed: the code-review plugin stops on a
-# PR Claude has already commented on, so after fixing findings, comment
-# "@codex review" for another pass.
+# Every trigger reviews, even a head reviewed before (a ready or reopen
+# toggle): any workflow in the repo posts as github-actions[bot], so a
+# "this head was reviewed" marker in a comment could be forged by a branch
+# that adds a workflow, and skipping on it would let a PR dodge its review.
+# The review brief is .github/claude-review-prompt.md, read from main; the
+# repo's review rules are in AGENTS.md (## Code Review Rules). Claude runs on
+# Opus at high effort with Read, Grep, and Glob only: no Bash, no MCP tools,
+# no GitHub write access. It returns a structured verdict, and the post job,
+# which never holds the Claude token, posts the inline findings and one
+# summary comment that starts "Claude review (Opus) at <sha>: APPROVE" or
+# "Claude review (Opus) at <sha>: BLOCK". The post job fails on BLOCK, so the
+# run's result carries the verdict. Trust the run, not the comment alone: a
+# workflow a branch adds also posts as github-actions[bot]. A real run is
+# main's copy of this file, and its review job ran in the claude-review
+# environment. Runs from a signal or a dispatch are attached to main's
+# commit, not the PR, so for those the run is only in the Actions tab, linked
+# from the comment's "Run log".
 # Comments post as github-actions[bot] through the workflow token, which can
 # write to pull requests but only read code. The Claude app's OIDC token
 # exchange rejects pull_request_target runs (anthropics/claude-code-action#713).
-# Review rules live in AGENTS.md (## Code Review Rules), loaded via CLAUDE.md.
-# Actions and the review plugin are pinned to full commit SHAs.
-# Public repo: each run waits for Mike's approval before it gets the token.
+# Actions are pinned to full commit SHAs.
+# .github/claude-review-check/ holds the tests for this file: the credential
+# boundary (check_boundary.py, which also runs against any repo's copy) and
+# the steps that refuse an APPROVE of an incomplete change. Run them with
+#   python3 -m unittest discover -s .github/claude-review-check
 name: Claude Review
 
 # Only main's copy of this file ever reviews, because the claude-review
@@ -25,8 +43,12 @@ name: Claude Review
 # - workflow_run always runs the default branch's copy.
 # - workflow_dispatch runs the dispatched ref's copy; from any ref but main,
 #   the environment refuses the job.
-# No job ever checks out or runs PR code; the review reads the change via
-# `gh pr diff`.
+# No job ever checks out or runs PR code. The review reads the change through
+# the API: the diff and the head copies of the changed files, as data.
+# In a public repository, GitHub blocks pull_request_target from 2026-12-02
+# unless an Actions event policy allows it (docs.github.com, "Securely using
+# pull_request_target"). Without one, PRs into main get no automatic review
+# there; a dispatch, and the signal for PRs into other branches, still work.
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers]
     types: [opened, ready_for_review, reopened]
@@ -44,10 +66,11 @@ on:
 permissions: {}
 
 jobs:
-  # Which PR to review. For workflow_run, the PR named in the signal's run
-  # title, accepted only if GitHub lists it on the run and it is an open,
-  # non-draft PR into a branch other than main opened by mellismas (a scope,
-  # not a boundary: agents open PRs as mellismas too). This job holds no
+  # Which PR and head to review. For workflow_run, the PR named in the
+  # signal's run title, accepted only if GitHub lists it on the run and it is
+  # an open, non-draft PR into a branch other than main opened by the owner
+  # account the step names (a scope, not a boundary: agents may open PRs as
+  # that account too). This job holds no
   # secret; the review job below keys its cancel group by the number it
   # returns, so an unvalidated title can't cancel another PR's review.
   resolve:
@@ -69,6 +92,10 @@ jobs:
       pull-requests: read
     outputs:
       number: ${{ steps.pr.outputs.number }}
+      head: ${{ steps.pr.outputs.head }}
+      base: ${{ steps.pr.outputs.base }}
+      base_ref: ${{ steps.pr.outputs.base_ref }}
+      context: ${{ steps.pr.outputs.context }}
     steps:
       - name: Resolve the pull request
         id: pr
@@ -87,12 +114,44 @@ jobs:
             workflow_run)
               n=$(sed -n 's/^Claude Review Signal for PR \([0-9][0-9]*\)$/\1/p' <<<"$RUN_TITLE")
               if [ -n "$n" ] && jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$RUN_PRS" >/dev/null; then
-                ok=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$n" --jq '.state == "open" and (.draft | not) and .user.login == "mellismas" and .base.ref != "main" and .head.repo.full_name == $ENV.GITHUB_REPOSITORY')
+                # Fetched on its own line so an API error fails the run
+                # instead of reading as "not eligible".
+                pr_json=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$n")
+                ok=$(jq --arg repo "$GITHUB_REPOSITORY" '.state == "open" and (.draft | not) and .user.login == "mellismas" and .base.ref != "main" and .head.repo.full_name == $repo' <<<"$pr_json")
                 if [ "$ok" = true ]; then pr="$n"; fi
               fi
               ;;
           esac
-          echo "number=$pr" >> "$GITHUB_OUTPUT"
+          head=""
+          base=""
+          base_ref=""
+          if [ -n "$pr" ]; then
+            # Only a plain number goes on to the API paths, the cancel group,
+            # and the comments.
+            if ! [[ "$pr" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::The pull request to review is not a number"
+              exit 1
+            fi
+            # The head and base are pinned here, so the review, its comments,
+            # and the summary all name one commit even if the PR moves.
+            read -r head base base_ref < <(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq '"\(.head.sha) \(.base.sha) \(.base.ref)"')
+            if ! [[ "$head" =~ ^[0-9a-f]{40}$ && "$base" =~ ^[0-9a-f]{40}$ && -n "$base_ref" ]]; then
+              echo "::error::PR #$pr returned no usable head or base commit"
+              exit 1
+            fi
+          fi
+          # The commit the review job checks out for its rules and context:
+          # the pinned base of a PR into main, so it matches the fetched
+          # change, and main itself for any other base.
+          context="$GITHUB_SHA"
+          if [ "$base_ref" = main ]; then context="$base"; fi
+          {
+            echo "number=$pr"
+            echo "head=$head"
+            echo "base=$base"
+            echo "base_ref=$base_ref"
+            echo "context=$context"
+          } >> "$GITHUB_OUTPUT"
 
   review:
     needs: resolve
@@ -102,81 +161,589 @@ jobs:
       group: claude-review-${{ needs.resolve.outputs.number }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    # Holds CLAUDE_CODE_OAUTH_TOKEN; only main may use it, and on this public
-    # repo every run waits for Mike's approval (Actions > Review deployments).
+    timeout-minutes: 30
+    # Holds CLAUDE_CODE_OAUTH_TOKEN; its deployment branch policy allows only main.
     environment: claude-review
     permissions:
       contents: read
-      pull-requests: write
-      issues: read
-    # Subprocess isolation for the review session. With this set, Claude Code
-    # strips its own credentials, the Claude token among them, from the
-    # environment of every program the session starts, and runs each command
-    # its Bash tool starts in its own process namespace, so a command the
-    # review may run can't read the token from the session's process either.
-    # A hook gets the stripped environment but not the namespace; this job
-    # configures no hooks, and one added later would not be isolated that way.
-    # GH_TOKEN stays, because the review's gh calls need it; it is this job's
-    # own token and ends with the job. The action turns this on by itself only
-    # for allowed_non_write_users, which this workflow must not set. Do not
-    # remove it.
-    env:
-      CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
+      pull-requests: read
+    outputs:
+      result: ${{ steps.check.outputs.result }}
     steps:
+      # With step debug logging on (a re-run with debug logging, or an
+      # ACTIONS_STEP_DEBUG secret or variable), the action prints every SDK
+      # message, Claude's answer included, and the runner prints each step
+      # output's value, both before the credential screen runs. So this job
+      # stops before Claude starts. Re-run without debug logging to review.
+      # RUNNER_DEBUG is GitHub's sign that step debug logging is on, and
+      # ACTIONS_STEP_DEBUG is the variable the action itself tests; this
+      # step sees the same environment the Claude step does. Runner
+      # diagnostic logging (ACTIONS_RUNNER_DEBUG) is refused too: its logs
+      # are kept with the run. DEBUG_SETTINGS is only true or false, never
+      # a secret's value.
+      - name: Refuse debug logging
+        env:
+          DEBUG_SETTINGS: ${{ secrets.ACTIONS_RUNNER_DEBUG == 'true' || vars.ACTIONS_RUNNER_DEBUG == 'true' || secrets.ACTIONS_STEP_DEBUG == 'true' || vars.ACTIONS_STEP_DEBUG == 'true' }}
+        run: |
+          if [ "${RUNNER_DEBUG:-}" = 1 ] || [ "${ACTIONS_STEP_DEBUG:-}" = true ] || [ "${DEBUG_SETTINGS:-}" = true ]; then
+            echo "::error::Debug logging is on, and it would print Claude's unscreened answer to this log. Re-run without debug logging."
+            exit 1
+          fi
       # The base commit of a PR into main, and main itself otherwise: never the
       # PR head, and never a non-main base. Anyone who can push can write to a
       # non-main branch without review, and its .claude/ settings, hooks, or
       # .mcp.json would load in this job alongside the token. So a PR into
-      # another branch is reviewed against main's rules and context. The plugin
-      # reads the change itself through `gh pr diff`.
+      # another branch is reviewed against main's rules and context. The
+      # resolve job picks the commit, so it is the base the change is fetched
+      # against.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ needs.resolve.outputs.context }}
           fetch-depth: 1
           persist-credentials: false
-      # Anthropic's code-review plugin, pinned to a commit of anthropics/claude-code
-      # (plugin last changed 2026-03-12). The marketplace name claude-code-plugins
-      # is reserved for Anthropic's GitHub source, so the pinned copy is served
-      # from a local marketplace named pinned-review.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: anthropics/claude-code
-          ref: 7779afb12e3635f46f56ec823979d68350ae000b
-          path: .review-plugins
-          sparse-checkout: /plugins/code-review/
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - name: Register pinned plugin marketplace
+      # The change, as data, outside the working directory so no CLAUDE.md,
+      # .claude/ settings, or skills inside it load. Nothing here is run.
+      - name: Fetch the change
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.resolve.outputs.number }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head }}
+          BASE_SHA: ${{ needs.resolve.outputs.base }}
+          CONTEXT_DIR: ${{ runner.temp }}/claude-review
         run: |
-          mkdir -p .review-plugins/.claude-plugin
-          echo '{"name":"pinned-review","owner":{"name":"mellismas"},"plugins":[{"name":"code-review","source":"./plugins/code-review"}]}' > .review-plugins/.claude-plugin/marketplace.json
-      # The isolation set in this job's env needs bubblewrap, and Ubuntu 24.04
-      # has to allow unprivileged user namespaces for it. The action installs
-      # these only for allowed_non_write_users, and only best-effort. Here a
-      # failure stops the job before the session starts: the last line proves a
-      # process namespace can be made, and Claude Code itself refuses to start
-      # without bubblewrap.
-      - name: Install the review session's sandbox
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends bubblewrap socat
-          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          set -euo pipefail
+          rm -rf "$CONTEXT_DIR"
+          mkdir -p "$CONTEXT_DIR/head"
+          notes="$CONTEXT_DIR/notes.txt"
+          : > "$notes"
+          pr_raw=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          # Exactly one PR object, or nothing below can be trusted (an empty
+          # answer would leave the gap check with no input and no marker).
+          if ! jq -s -e 'length == 1 and (.[0] | type == "object")' <<<"$pr_raw" >/dev/null; then
+            echo "::error::The pull request lookup did not return one PR object"
+            exit 1
           fi
-          bwrap --unshare-pid --ro-bind / / --proc /proc --dev /dev true
-      - uses: anthropics/claude-code-action@c84e279f859e2591391e95bd309286eb111c345f # v1.0.284
+          jq --arg head "$HEAD_SHA" --arg base "$BASE_SHA" '{number, title, body, author: .user.login, draft, base: {ref: .base.ref, sha: $base}, head: {ref: .head.ref, sha: $head}}' <<<"$pr_raw" > "$CONTEXT_DIR/pr.json"
+          # Three dots: from the merge base, as the PR's own diff is.
+          if ! gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" -H "Accept: application/vnd.github.diff" > "$CONTEXT_DIR/pr.diff"; then
+            : > "$CONTEXT_DIR/pr.diff"
+            echo "pr.diff is empty: the API would not return the diff (it may be too large). Review from files.json and head/, and count what you could not see as a coverage gap." >> "$notes"
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" --jq '[.files[] | {filename, previous_filename, status, sha, additions, deletions}]' > "$CONTEXT_DIR/files.json"
+          count=$(jq length "$CONTEXT_DIR/files.json")
+          # File modes, from the git trees themselves: a mode change (an
+          # executable bit, a file turned into a symlink or a submodule) has
+          # no lines to count, so a diff that lost it would still match. Each
+          # file gets base_mode (the merge base's, at previous_filename for a
+          # rename) and head_mode, empty where the path doesn't exist. A tree
+          # GitHub cut short, or one that can't be read, is a coverage gap.
+          trees=$(mktemp -d)
+          merge_base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" --jq '.merge_base_commit.sha') || merge_base=""
+          if [[ "$merge_base" =~ ^[0-9a-f]{40}$ ]] &&
+            gh api "repos/$GITHUB_REPOSITORY/git/trees/$merge_base?recursive=1" > "$trees/base.json" &&
+            gh api "repos/$GITHUB_REPOSITORY/git/trees/$HEAD_SHA?recursive=1" > "$trees/head.json" &&
+            jq -e -s 'length == 2 and all(.[]; type == "object" and .truncated == false and (.tree | type == "array"))' "$trees/base.json" "$trees/head.json" >/dev/null; then
+            # One file per line, so the check step can tell that the review
+            # was shown a changed file's whole line.
+            jq -r --slurpfile base "$trees/base.json" --slurpfile head "$trees/head.json" '
+              ([$base[0].tree[] | select(.type != "tree") | {key: .path, value: .mode}] | from_entries) as $b
+              | ([$head[0].tree[] | select(.type != "tree") | {key: .path, value: .mode}] | from_entries) as $h
+              | map(. + {base_mode: ($b[.previous_filename // .filename] // ""), head_mode: ($h[.filename] // "")})
+              | if length == 0 then "[]" else "[\n" + (map(tojson) | join(",\n")) + "\n]" end' "$CONTEXT_DIR/files.json" > "$trees/files.json"
+            mv "$trees/files.json" "$CONTEXT_DIR/files.json"
+          else
+            gap="The file modes of the change could not be read in full from the git trees, so a mode or type change may be missing."
+            printf '%s\n' "$gap" >> "$CONTEXT_DIR/coverage-gap"
+            echo "$gap Count that as a coverage gap: this review cannot approve." >> "$notes"
+          fi
+          rm -rf "$trees"
+          # The compare API stops at 300 files, and then pr.diff and
+          # files.json can both leave files out while looking complete. The
+          # pull request's own count of changed files is the manifest: when
+          # the list falls short of it, reaches the cap, or the count can't be
+          # read, part of the change was never supplied. The count is taken
+          # only from the same lookup as a PR still at the pinned head and base,
+          # and compared in jq as a JSON integer. coverage-gap records the gap
+          # for the check step, which refuses an APPROVE while it exists; its
+          # text is fixed wording and numbers, nothing the PR wrote. The
+          # session can read this folder but not write to it.
+          gap=$(jq -r --argjson count "$count" --arg head "$HEAD_SHA" --arg base "$BASE_SHA" '
+            if .head.sha != $head or .base.sha != $base then "The pull request moved after the review pinned its head and base, so its count of changed files may not match the change supplied."
+            elif (.changed_files | type) != "number" or .changed_files < 0 or .changed_files != (.changed_files | floor) then "The pull request reported no usable count of changed files, so files may be missing from pr.diff and files.json."
+            elif $count >= 300 then "The compare API listed \($count) changed files, its limit, so files may be missing from pr.diff and files.json."
+            elif .changed_files != $count then "The compare API listed \($count) changed files and the pull request reports \(.changed_files), so files may be missing from pr.diff and files.json."
+            else "" end' <<<"$pr_raw")
+          if [ -n "$gap" ]; then
+            printf '%s\n' "$gap" >> "$CONTEXT_DIR/coverage-gap"
+            echo "$gap Count that as a coverage gap: this review cannot approve." >> "$notes"
+          fi
+          # One API request per copy. The workflow token's budget (1,000
+          # requests an hour) is shared by every run in the repo, and every
+          # review fetches again, so copies stop at 100 files.
+          # A changed file that still exists but has no copy under head/ (a
+          # binary, a file over 1 MB, one past the 100-copy limit, an unusual
+          # name, or a copy that couldn't be fetched) counts toward a coverage
+          # gap, and the check step won't let an APPROVE through. pr.diff may
+          # show part of such a file, or nothing (a binary's diff has no
+          # text, and a renamed binary can change with no line counted), so
+          # only the head copy counts as the file having been in view. A
+          # removed file needs no copy.
+          fetched=0
+          unseen=0
+          no_copy() {
+            echo "$1" >> "$notes"
+            unseen=$((unseen + 1))
+          }
+          for ((i = 0; i < count; i++)); do
+            shown=$(jq -r --argjson i "$i" '.[$i].filename | @json' "$CONTEXT_DIR/files.json")
+            status=$(jq -r --argjson i "$i" '.[$i].status' "$CONTEXT_DIR/files.json")
+            blob=$(jq -r --argjson i "$i" '.[$i].sha // ""' "$CONTEXT_DIR/files.json")
+            if [ "$status" = removed ]; then
+              continue
+            fi
+            # A control character (a newline, say) would let the shell read
+            # one name as another, so such paths get no copy.
+            if jq -e --argjson i "$i" '.[$i].filename | test("[\u0000-\u001f\u007f]")' "$CONTEXT_DIR/files.json" >/dev/null; then
+              no_copy "head/ has no copy of a file whose name holds a control character: $shown. Review it from pr.diff."
+              continue
+            fi
+            path=$(jq -r --argjson i "$i" '.[$i].filename' "$CONTEXT_DIR/files.json")
+            # Only plain relative paths are written under head/.
+            case "/$path/" in
+              *"/../"* | *"/./"* | *"//"*)
+                no_copy "head/ has no copy of a file with an unusual path: $shown"
+                continue
+                ;;
+            esac
+            if [ "$fetched" -ge 100 ]; then
+              no_copy "head/ has no copy of $shown: copies stop at 100 files. Review it from pr.diff."
+              continue
+            fi
+            dest="$CONTEXT_DIR/head/$path"
+            # Two names never share one copy.
+            if [ -e "$dest" ]; then
+              no_copy "head/ has no copy of $shown: another changed file already took that path."
+              continue
+            fi
+            fetched=$((fetched + 1))
+            if ! [[ "$blob" =~ ^[0-9a-f]{40}$ ]] || ! mkdir -p "$(dirname "$dest")" ||
+              ! gh api "repos/$GITHUB_REPOSITORY/git/blobs/$blob" -H "Accept: application/vnd.github.raw" > "$dest"; then
+              rm -f "$dest"
+              no_copy "head/ has no copy of $shown: it could not be fetched (a submodule, or an API error)."
+              continue
+            fi
+            # Claude's Read refuses binary files, so a binary copy would make
+            # the read proof fail for a reason a re-run can't fix.
+            if [ -s "$dest" ] && ! grep -Iq '' "$dest"; then
+              rm -f "$dest"
+              no_copy "head/ has no copy of $shown: it is a binary file. Review it from pr.diff and files.json."
+              continue
+            fi
+            if [ "$(stat -c %s "$dest")" -gt 1048576 ]; then
+              rm -f "$dest"
+              no_copy "head/ has no copy of $shown: it is over 1 MB. Review it from pr.diff."
+            fi
+          done
+          # The diff must hold the whole change: one file section per listed
+          # file (a file whose type changes gets two sections with the same
+          # header, so distinct headers are counted), and as many added and
+          # removed lines as the compare API counts. A section's header lines
+          # (before its first @@) are skipped, and no hunk line starts with
+          # "diff --git", so a diff that downloaded but lost a file, a hunk,
+          # or a removed file's body doesn't match, and that is a gap too.
+          if [ -s "$CONTEXT_DIR/pr.diff" ]; then
+            # -a: a diff of a binary-looking file can hold NUL bytes, and grep
+            # would then print one "Binary file matches" line instead of the
+            # headers. || true: no header at all is a gap, not a failed step.
+            headers=$( (LC_ALL=C grep -a '^diff --git ' "$CONTEXT_DIR/pr.diff" || true) | LC_ALL=C sort -u | wc -l | tr -d ' ')
+            read -r adds dels < <(jq -r '[(map(.additions // 0) | add // 0), (map(.deletions // 0) | add // 0)] | @tsv' "$CONTEXT_DIR/files.json")
+            read -r diff_adds diff_dels < <(LC_ALL=C awk 'BEGIN {h = 1} /^diff --git /{h = 1; next} /^@@/{h = 0; next} h {next} /^\+/{a++} /^-/{d++} END {print a + 0, d + 0}' "$CONTEXT_DIR/pr.diff")
+            if [ "$headers" != "$count" ] || [ "$diff_adds" != "$adds" ] || [ "$diff_dels" != "$dels" ]; then
+              gap="pr.diff has $headers file sections, $diff_adds added and $diff_dels removed lines, but the compare API listed $count changed files, $adds added and $dels removed lines, so the diff may be missing part of the change."
+              printf '%s\n' "$gap" >> "$CONTEXT_DIR/coverage-gap"
+              echo "$gap Count that as a coverage gap: this review cannot approve." >> "$notes"
+            fi
+          fi
+          if [ "$unseen" -gt 0 ]; then
+            gap="$unseen of the changed files have no copy under head/ (a binary, a file over 1 MB, one past the 100-copy limit, an unusual name, or a copy that could not be fetched), so the review could not see all of the change."
+            printf '%s\n' "$gap" >> "$CONTEXT_DIR/coverage-gap"
+            echo "$gap Count that as a coverage gap: this review cannot approve." >> "$notes"
+          fi
+          echo "Fetched $count changed files for PR #$PR at $HEAD_SHA"
+      - name: Build the review prompt
+        id: prompt
+        env:
+          PR: ${{ needs.resolve.outputs.number }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head }}
+          BASE_SHA: ${{ needs.resolve.outputs.base }}
+          CONTEXT_DIR: ${{ runner.temp }}/claude-review
+        run: |
+          set -euo pipefail
+          brief=.github/claude-review-prompt.md
+          if ! [ -s "$brief" ]; then
+            echo "::error::$brief is missing on main"
+            exit 1
+          fi
+          delim="BRIEF_$(openssl rand -hex 16)"
+          {
+            echo "text<<$delim"
+            echo "Repository: $GITHUB_REPOSITORY"
+            echo "Pull request: #$PR"
+            echo "Head commit under review: $HEAD_SHA"
+            echo "Base branch commit: $BASE_SHA"
+            echo "Context folder: $CONTEXT_DIR"
+            echo
+            cat "$brief"
+            echo "$delim"
+          } >> "$GITHUB_OUTPUT"
+      # --tools restricts the built-in tool set to Read, Grep, and Glob, and
+      # --permission-mode default keeps --allowedTools a strict auto-approval
+      # list. From v1.0.273 the action starts prompt-driven sessions in auto
+      # mode, where a safety review can pass tool calls that no allow rule
+      # covers. This job reads text a pull request controls and holds the
+      # Claude token, so it stays on the earlier default. Do not remove the
+      # flag.
+      # --strict-mcp-config drops MCP servers from anywhere but --mcp-config,
+      # including claude.ai connectors tied to the subscription login.
+      # --setting-sources user loads no project or local settings, so a
+      # .claude/settings.json on main can't add a hook, a statusLine or
+      # apiKeyHelper command, or an env value. --tools limits only what the
+      # model can call; Claude Code runs those commands itself, with the
+      # Claude token in their environment. The user settings are the action's
+      # own (this step passes it no settings input). The review reads
+      # AGENTS.md because the prompt tells it to, not because CLAUDE.md loads.
+      # --allowedTools scopes Read, Grep, and Glob to the checked-out base
+      # repository (./**) and the fetched change context
+      # (/${{ runner.temp }}/claude-review/**, where the leading / combines with
+      # runner.temp's leading / into Claude Code's // filesystem-root prefix),
+      # leaving the rest of $HOME, $RUNNER_TEMP, and the host unapproved.
+      # --disallowedTools explicitly denies process/device trees, .git, and
+      # Claude/CLI config files including ~/.claude.json (not ~/**, because on
+      # ubuntu-latest both $GITHUB_WORKSPACE and $RUNNER_TEMP live under $HOME,
+      # and deny rules override allow rules), and the check step below
+      # withholds any output that holds a credential anyway.
+      - id: claude
+        uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67 # v1.0.286
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          plugin_marketplaces: "./.review-plugins"
-          plugins: "code-review@pinned-review"
-          prompt: "/code-review:code-review --comment ${{ github.repository }}/pull/${{ needs.resolve.outputs.number }}"
-          # --permission-mode default opts this job out of auto mode. From v1.0.273 the
-          # action starts sessions in auto mode, where a safety review can pass a tool
-          # call that no allow rule covers; in default mode that call is denied. The
-          # allow rules here are --allowedTools below plus the code-review command's own
-          # allowed-tools (scoped gh calls), and read-only tools need no rule. This job
-          # reads text a pull request controls and holds the Claude token. Do not remove
-          # the flag.
-          claude_args: '--allowedTools "mcp__github_inline_comment__create_inline_comment" --permission-mode default'
+          github_token: ${{ github.token }}
+          prompt: ${{ steps.prompt.outputs.text }}
+          claude_args: |
+            --model claude-opus-5-5
+            --effort high
+            --permission-mode default
+            --tools Read,Grep,Glob
+            --strict-mcp-config
+            --setting-sources user
+            --allowedTools "Read(./**)" "Grep(./**)" "Glob(./**)" "Read(/${{ runner.temp }}/claude-review/**)" "Grep(/${{ runner.temp }}/claude-review/**)" "Glob(/${{ runner.temp }}/claude-review/**)"
+            --disallowedTools "Read(//proc/**)" "Read(//sys/**)" "Read(//dev/**)" "Read(./.git/**)" "Read(~/.claude.json)" "Read(~/.claude/**)" "Read(~/.config/**)" "Read(~/.ssh/**)"
+            --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","summary","coverage","findings"],"properties":{"verdict":{"type":"string","enum":["APPROVE","BLOCK"]},"summary":{"type":"string"},"coverage":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["severity","category","path","line","title","body"],"properties":{"severity":{"type":"string","enum":["P0","P1","P2","P3","P4","nit"]},"category":{"type":"string","enum":["security","bypassable-check","malformed-input","test-strength","correctness","data-exposure","governance","evidence","content","other"]},"path":{"type":"string"},"line":{"type":"integer","minimum":0},"title":{"type":"string"},"body":{"type":"string"}}}}}}'
+      - name: Check the review output
+        id: check
+        env:
+          EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
+          CONTEXT_DIR: ${{ runner.temp }}/claude-review
+          CLAUDE_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$EXEC_FILE" ] || ! [ -s "$EXEC_FILE" ]; then
+            echo "::error::No transcript, so the review can't show it read the change"
+            exit 1
+          fi
+          # Claude's answer is read from the transcript, never passed in this
+          # step's env: GitHub prints a step's env at the top of its log, which
+          # anyone who can read the repository can open, and the answer hasn't
+          # been screened yet. It is the structured_output of the session's one
+          # result message, the same object the action's structured_output
+          # output is made from, and only from a result that succeeded.
+          RESULT=$(jq -s -c 'if length == 1 and (.[0] | type == "array") then [.[0][] | select(type == "object" and .type == "result")] else [] end | if length == 1 and .[0].subtype == "success" and .[0].is_error == false then .[0].structured_output else null end' "$EXEC_FILE" 2>/dev/null || true)
+          if [ -z "$RESULT" ] || ! jq -e 'type == "object" and (.verdict == "APPROVE" or .verdict == "BLOCK") and (.findings | type == "array")
+            and all(.findings[]; type == "object"
+              and (.severity | IN("P0", "P1", "P2", "P3", "P4", "nit"))
+              and (.category | IN("security", "bypassable-check", "malformed-input", "test-strength", "correctness", "data-exposure", "governance", "evidence", "content", "other")))' <<<"$RESULT" >/dev/null; then
+            echo "::error::Claude returned no valid review"
+            exit 1
+          fi
+          # An APPROVE needs the change in view. An empty pr.diff with changed
+          # files listed means the diff could not be fetched, so part of the
+          # change went unseen, which the brief says is a BLOCK.
+          if [ "$(jq -r .verdict <<<"$RESULT")" = APPROVE ] && ! [ -s "$CONTEXT_DIR/pr.diff" ] && [ "$(jq length "$CONTEXT_DIR/files.json")" -gt 0 ]; then
+            echo "::error::pr.diff is empty although files.json lists changed files, so the review could not see the whole change and its APPROVE is not accepted"
+            exit 1
+          fi
+          # Read proof: a verdict given before reading the change is not a
+          # review. Before the message that gives the verdict, the transcript
+          # must show the results (not just the calls) of a successful Read
+          # of pr.diff and, when head/ holds any file, a successful Read
+          # of a head copy or a Grep of them that matched something. Paths
+          # with "." or ".." parts don't count. It also checks that the
+          # session stayed in default permission mode with only the read tools
+          # and no MCP server. It catches an answer given without looking; it
+          # can't prove the reading was careful.
+          need_head=false
+          if [ -n "$(find "$CONTEXT_DIR/head" -type f -print -quit)" ]; then
+            need_head=true
+          fi
+          # A mode or type change can be the whole change, with only a header
+          # in pr.diff, so for each file whose mode differs the transcript must
+          # also show successful Reads of files.json that returned that file's
+          # whole line, which holds both modes (the fetch step writes one file
+          # per line). A files.json that isn't a list refuses the verdict.
+          if ! jq -s -e '
+            length == 1
+            and (.[0]
+            | type == "array"
+              and all(.[]; type == "object")
+              and (["Read", "Grep", "Glob", "StructuredOutput"] as $ok
+              | [.[] | select(.type == "system" and .subtype == "init")] as $init
+              | ($init | length) > 0
+                and all($init[];
+                  (.tools | type == "array")
+                  and ((.tools - $ok) | length) == 0
+                  and (.mcp_servers | type == "array")
+                  and ((.mcp_servers | length) == 0)
+                  and .permissionMode == "default")
+                and all(.[] | select(has("permissionMode")); .permissionMode == "default")
+                and all(.[] | select(.type == "assistant");
+                  (.message | type == "object")
+                  and ((.message.content | type == "string")
+                    or ((.message.content | type == "array") and all(.message.content[]; type == "object"))))
+                and all(.[] | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use");
+                  (.name | type == "string") and (.name as $n | $ok | index($n) != null))))
+          ' "$EXEC_FILE" >/dev/null; then
+            echo "::error::The review session did not stay in default permission mode with only Read, Grep, and Glob and no MCP server, so it is not accepted"
+            exit 1
+          fi
+          if ! jq -e --arg ctx "$CONTEXT_DIR" --argjson need_head "$need_head" --slurpfile files "$CONTEXT_DIR/files.json" '
+            def norm: gsub("\\\\"; "/") | ascii_downcase;
+            def canon: split("/") | all(. != "." and . != "..");
+            def text: if type == "string" then . elif type == "array" then (map(.text? // "") | join("")) else "" end;
+            ($ctx | norm) as $c
+            | (. as $all | [range(0; length) | select($all[.].type == "assistant" and any($all[.].message.content[]?; .type == "tool_use" and .name == "StructuredOutput"))] | first // ($all | length)) as $end
+            | .[0:$end] as $before
+            | ([$before[] | select(.type == "user") | .message.content[]? | select(type == "object" and .type == "tool_result" and ((.is_error // false) | not)) | {key: .tool_use_id, value: (.content | text)}] | from_entries) as $done
+            | [$before[] | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use")] as $calls
+            | [$calls[] | select(.id != null and $done[.id] != null) | {name, path: (.input.file_path // .input.path // "" | norm), out: $done[.id]}] as $ok
+            | ($files | length == 1 and (.[0] | type == "array" and all(.[]; type == "object"))) as $listed
+            | [$files[0][]? | objects | select((.base_mode // "") != "" and (.head_mode // "") != "" and .base_mode != .head_mode) | tojson] as $rows
+            | ([$ok[] | select(.name == "Read" and .path == ($c + "/files.json")) | .out] | join("\n")) as $seen
+            | $listed
+              and any($ok[]; .name == "Read" and .path == ($c + "/pr.diff"))
+              and all($rows[]; . as $r | $seen | contains($r))
+              and (($need_head | not) or any($ok[];
+                (.path | canon)
+                and ((.name == "Read" and (.path | startswith($c + "/head/")))
+                  or (.name == "Grep" and (.path == ($c + "/head") or (.path | startswith($c + "/head/"))) and (.out | test("^No (matches|files) found") | not)))))
+          ' "$EXEC_FILE" >/dev/null; then
+            echo "::error::The review gave a verdict without reading pr.diff, the changed files, and (when a mode changed) that file's line in files.json, so it is not accepted"
+            exit 1
+          fi
+          if { [ -n "$CLAUDE_TOKEN" ] && grep -qF -- "$CLAUDE_TOKEN" <<<"$RESULT"; } ||
+            grep -qE 'sk-ant-[A-Za-z0-9_-]{8,}|gh[opsur]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}' <<<"$RESULT"; then
+            echo "::error::The review output held a credential-shaped string, so it is withheld"
+            exit 1
+          fi
+          # An APPROVE needs the whole change in view. When the fetch step
+          # recorded that files may be missing, the verdict becomes BLOCK and
+          # the coverage line says why; the findings still post. The reason is
+          # the workflow's own text, not the session's.
+          if [ -e "$CONTEXT_DIR/coverage-gap" ] && [ "$(jq -r .verdict <<<"$RESULT")" = APPROVE ]; then
+            echo "::warning::Not approved: the fetch step recorded a coverage gap (see the coverage line)"
+            RESULT=$(jq --rawfile why "$CONTEXT_DIR/coverage-gap" '.verdict = "BLOCK" | .coverage = ("Not approved: " + ($why | split("\n") | map(select(length > 0)) | join(" ")) + " An APPROVE needs the whole change in view. " + (.coverage | tostring))' <<<"$RESULT")
+          fi
+          # The post job gets the result in one environment variable, the only
+          # way a job's output reaches another job's script without an
+          # expression in it. GitHub prints that variable in the post job's
+          # log, so only this step's output goes there: capped, and through
+          # the screen below, which is the text the post job publishes anyway.
+          # Linux refuses a variable over 128 KiB (bytes, not characters), so
+          # fields are capped as the post job would cap them and a result
+          # still over 120,000 bytes is withheld. Either way the post job
+          # reports a BLOCK with no review.
+          compact=$(jq -c '.summary |= (tostring | .[0:4000]) | .coverage |= (tostring | .[0:2000]) | .findings |= map(.title |= (tostring | .[0:200]) | .body |= (tostring | .[0:6000]) | .path |= (tostring | .[0:4096]))' <<<"$RESULT")
+          bytes=$(printf '%s' "$compact" | wc -c)
+          if [ "$bytes" -gt 120000 ]; then
+            echo "::error::The review output is $bytes bytes, over the 120,000 the post job can take, so it is withheld"
+            exit 1
+          fi
+          # The post job publishes the text so it renders exactly as written
+          # (its clean() escapes every ASCII punctuation mark, so no Markdown
+          # or HTML forms: no character reference, emphasis, link, code
+          # span, or tag), and it first removes control, zero-width, and
+          # format characters, which would show as nothing. So the exact
+          # text that leaves this job, with those characters removed the
+          # same way (`unseen`, kept identical in both jobs), is what readers
+          # will see. The credential patterns and the Claude token are
+          # matched against it, after every transform above. Anything that
+          # matches is withheld.
+          if ! jq -e '
+            def unseen: gsub("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]+"; "") | gsub("(?:\\p{Cf}|\\p{Default_Ignorable_Code_Point})+"; "");
+            ([.. | strings] | join("\n")) as $raw
+            | (env.CLAUDE_TOKEN // "") as $tok
+            | all($raw, ($raw | unseen);
+                (test("sk-ant-[A-Za-z0-9_-]{8,}|gh[opsur]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}") | not)
+                and ($tok == "" or index($tok) == null))
+          ' <<<"$compact" >/dev/null; then
+            echo "::error::The review output, as GitHub would show it, held a credential-shaped string, so it is withheld"
+            exit 1
+          fi
+          delim="RESULT_$(openssl rand -hex 16)"
+          {
+            echo "result<<$delim"
+            printf '%s\n' "$compact"
+            echo "$delim"
+          } >> "$GITHUB_OUTPUT"
+
+  # Posts what the review found. A separate job, so the Claude token and a
+  # pull-requests: write token are never in one job.
+  post:
+    needs: [resolve, review]
+    if: ${{ always() && needs.resolve.outputs.number != '' && (needs.review.result == 'success' || needs.review.result == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Post the review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.resolve.outputs.number }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head }}
+          BASE_REF: ${{ needs.resolve.outputs.base_ref }}
+          BASE_SHA: ${{ needs.resolve.outputs.base }}
+          REVIEW_RESULT: ${{ needs.review.result }}
+          RESULT: ${{ needs.review.outputs.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          # After a newer push, a new base branch, or a new base commit this
+          # verdict could describe a different diff, so nothing is posted.
+          # The run fails, so it never reads as a passed review. A push starts
+          # no review here; the new head needs a dispatch.
+          # It is checked before anything is posted, again just before the
+          # verdict, and once more after it. A failed lookup reads as moved.
+          fresh() {
+            read -r now state now_ref now_base < <(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '"\(.head.sha) \(.state) \(.base.ref) \(.base.sha)"')
+            [ "$state" = open ] && [ "$now" = "$HEAD_SHA" ] && [ "$now_ref" = "$BASE_REF" ] && [ "$now_base" = "$BASE_SHA" ]
+          }
+          if ! fresh; then
+            echo "::error::Not a verdict: PR #$PR is $state at $now into $now_ref at $now_base, not open at $HEAD_SHA into $BASE_REF at $BASE_SHA. Nothing posted. To review it as it is now: gh workflow run claude-review.yml -f pr=$PR"
+            exit 1
+          fi
+          title="Claude review (Opus) at $HEAD_SHA"
+          if [ "$REVIEW_RESULT" != success ] || [ -z "$RESULT" ]; then
+            jq -n --arg title "$title" --arg run "$RUN_URL" --arg pr "$PR" '{body: ($title + ": BLOCK\n\nThe review did not finish, or its output failed the check, so this head has no Claude review. One common cause: the action reviews only for a person, so a run a bot or app account started stops it. Run log: " + $run + "\n\nTo review again: `gh workflow run claude-review.yml -f pr=" + $pr + "`")}' > "$work/summary.json"
+            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --input "$work/summary.json" >/dev/null
+            echo "::error::Posted BLOCK: the review did not finish"
+            exit 1
+          fi
+          # Claude's text is data, published as plain text that shows exactly
+          # as written. Control, zero-width, and format characters go first
+          # (`unseen`, the same as the review job's credential screen), then
+          # every ASCII punctuation mark is backslash-escaped, so no Markdown
+          # or HTML forms: no character reference, emphasis, link, image,
+          # code span or fence, tag, comment, table, heading, or math. What
+          # the screen checked is what a reader sees, and no image or block
+          # GitHub renders itself (mermaid, a suggestion) can form. An escaped
+          # @ shows as a plain @, which GitHub may still read as a mention,
+          # so a zero-width space also follows each @, and the text can't
+          # page anyone or summon another bot. A line's leading spaces and tabs
+          # become no-break spaces, so indentation still shows but no indented
+          # code block forms (a code block would show the escapes literally).
+          # Each field is cut to its length before it is escaped, so a cut
+          # never splits an escape, and a title is kept to one line with no
+          # trailing space, which would stop its bold header from closing. A
+          # line of only spaces stays blank, so paragraphs keep their breaks.
+          # The path keeps its real spelling for the inline-comment API. For
+          # display it loses hidden characters, backticks, and control
+          # characters and sits in a code span, which shows text as written.
+          # Severity and category are checked against the
+          # schema's lists in the review job before they get here. Any P0 to P4
+          # finding makes the verdict BLOCK; only nits don't.
+          jq '
+            def unseen: gsub("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]+"; "") | gsub("(?:\\p{Cf}|\\p{Default_Ignorable_Code_Point})+"; "");
+            def clean(n): tostring | .[0:n] | unseen | gsub("(?<c>[!-/:-@\\[-`{-~])"; "\\\(.c)") | gsub("@(?<c>[A-Za-z0-9])"; "@\u200b\(.c)") | gsub("(?<s>\\A|\n|\r)(?<w>[ \t]+)(?=[^ \t\r\n])"; "\(.s)\("\u00a0" * (.w | gsub("\t"; "    ") | length))");
+            .verdict = (if any(.findings[]; .severity != "nit") or .verdict != "APPROVE" then "BLOCK" else "APPROVE" end)
+            | .summary |= clean(4000)
+            | .coverage |= clean(2000)
+            | .findings |= (sort_by(.severity as $s | ["P0","P1","P2","P3","P4","nit"] | index($s)) | map(
+                .title |= (tostring | gsub("[\r\n\t]+"; " ") | .[0:200] | sub("[ \u00a0]+$"; "") | clean(200)) | .body |= clean(6000)
+                | .dpath = (.path | tostring | unseen | gsub("[`[:cntrl:]]+"; " ") | .[0:500])
+                | .path |= (tostring | .[0:4096])
+                | .line |= (if type == "number" and . > 0 then floor else 0 end)))
+          ' <<<"$RESULT" > "$work/review.json"
+          verdict=$(jq -r .verdict "$work/review.json")
+          # Inline comments on the reviewed head, as one review. If GitHub
+          # refuses the batch (a line outside the diff), each is tried alone,
+          # and any that still can't anchor are given in full in the summary.
+          jq '[.findings | to_entries[] | select(.value.line > 0) | .key]' "$work/review.json" > "$work/inline.json"
+          echo '[]' > "$work/anchored.json"
+          if [ "$(jq length "$work/inline.json")" -gt 0 ]; then
+            jq --arg head "$HEAD_SHA" --arg title "$title" '{commit_id: $head, event: "COMMENT", body: ($title + ": inline findings. The summary comment has the verdict."), comments: [.findings | to_entries[] | select(.value.line > 0) | {path: .value.path, line: .value.line, side: "RIGHT", body: ("**[" + .value.severity + "] " + .value.title + "**\n\n" + .value.body)}]}' "$work/review.json" > "$work/inline-review.json"
+            if gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" --input "$work/inline-review.json" >/dev/null; then
+              cp "$work/inline.json" "$work/anchored.json"
+            else
+              # At most 50 tries, to keep the token's API budget for the
+              # verdict; the rest are given in full in the summary.
+              echo "::warning::GitHub refused the inline review as a batch; posting each comment alone"
+              for k in $(jq -r '.[0:50][]' "$work/inline.json"); do
+                jq --arg head "$HEAD_SHA" --argjson k "$k" '.findings[$k] | {commit_id: $head, path, line, side: "RIGHT", body: ("**[" + .severity + "] " + .title + "**\n\n" + .body)}' "$work/review.json" > "$work/one.json"
+                if gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/comments" --input "$work/one.json" >/dev/null; then
+                  jq --argjson k "$k" '. + [$k]' "$work/anchored.json" > "$work/anchored.next" && mv "$work/anchored.next" "$work/anchored.json"
+                fi
+              done
+            fi
+          fi
+          # GitHub caps a comment at 65,536 characters. When the summary would
+          # pass 60,000, findings not posted inline go in full into numbered
+          # comments first, and the summary lists every finding by title.
+          # Nothing is dropped, and the verdict is always the last comment.
+          jq --arg title "$title" --arg run "$RUN_URL" --arg base "$BASE_SHA" --slurpfile anchored "$work/anchored.json" '
+            def cap: 60000;
+            (.findings | length) as $n
+            | ([.findings[] | select(.severity != "nit")] | length) as $b
+            | [.findings | to_entries[] | {
+                line: "\(.key + 1). [\(.value.severity)] [\(.value.category)] `\(.value.dpath)\(if .value.line > 0 then ":\(.value.line)" else "" end)` \(.value.title)",
+                inline: ((.key as $k | $anchored[0] | index($k)) != null),
+                body: .value.body}] as $items
+            | ($title + ": " + .verdict + "\n\n" + .summary + "\n\n"
+                + (if $n == 0 then "No findings.\n\n" else "Findings (" + ($b | tostring) + " P0 to P4, " + (($n - $b) | tostring) + " nit):\n\n" end)) as $top
+            | ("Coverage: " + .coverage + "\n\nReviewed against base commit " + $base + ". Run log: " + $run) as $tail
+            | [$items[] | .line + (if .inline then " (inline)" else "\n\n" + .body end)] as $full
+            | if ($top + ($full | join("\n\n")) + "\n\n" + $tail | length) <= cap then
+                {parts: [], summary: ($top + ($full | join("\n\n")) + (if $n > 0 then "\n\n" else "" end) + $tail)}
+              else
+                ([$items[] | select(.inline | not) | .line + "\n\n" + .body]
+                  | reduce .[] as $t ([]; if length > 0 and ((.[-1] | length) + ($t | length) + 2) <= cap then .[-1] += "\n\n" + $t else . + [$t] end)) as $chunks
+                | ($chunks | length) as $m
+                | ([$items[] | .line + (if .inline then " (inline)" else " (in full in a findings comment above)" end)]
+                    | reduce .[] as $l ({text: "", left: 0}; if .left == 0 and ((.text | length) + ($l | length) + 2) <= 50000 then .text += $l + "\n\n" else .left += 1 end)) as $list
+                | {parts: [$chunks | to_entries[] | $title + ": findings in full, part \(.key + 1) of \($m)\n\n" + .value],
+                   summary: ($top + $list.text
+                     + (if $list.left > 0 then "...and \($list.left) more findings, each in full inline or in a findings comment above.\n\n" else "" end)
+                     + $tail)}
+              end
+          ' "$work/review.json" > "$work/post.json"
+          parts=$(jq '.parts | length' "$work/post.json")
+          for ((i = 0; i < parts; i++)); do
+            jq --argjson i "$i" '{body: .parts[$i]}' "$work/post.json" > "$work/part.json"
+            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --input "$work/part.json" >/dev/null
+          done
+          jq '{body: .summary}' "$work/post.json" > "$work/summary.json"
+          if ! fresh; then
+            echo "::error::Not a verdict: PR #$PR moved while the findings were posting and is now $state at $now into $now_ref at $now_base. The verdict is not posted. To review it as it is now: gh workflow run claude-review.yml -f pr=$PR"
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --input "$work/summary.json" >/dev/null
+          if ! fresh; then
+            echo "::error::Not a verdict: PR #$PR moved as the verdict was posted and is now $state at $now into $now_ref at $now_base, so this run does not count as its review. To review it as it is now: gh workflow run claude-review.yml -f pr=$PR"
+            exit 1
+          fi
+          # The run's result carries the verdict too: a comment can be
+          # imitated by any workflow a branch adds, this run's result can't.
+          if [ "$verdict" != APPROVE ]; then
+            echo "::error::Posted $title: BLOCK"
+            exit 1
+          fi
+          echo "Posted: $title: APPROVE"
