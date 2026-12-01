@@ -399,7 +399,8 @@ class CoverageTest(unittest.TestCase):
             capture_output=True, text=True, timeout=300, check=False)
 
     def _fetch(self, changed_files: Any, listed: int, head: str = HEAD, extra: list[dict[str, Any]] | None = None,
-               diff_omits: int = 0, diff_edit: Callable[[str], str] | None = None, trees: str = "whole") -> None:
+               diff_omits: int = 0, diff_edit: Callable[[str], str] | None = None, trees: str = "whole",
+               diff_bytes: Callable[[bytes], bytes] | None = None) -> None:
         # Removed files carry no diff text here, as a removed binary would; a removed file needs none.
         files = [{"filename": "src/a.txt", "status": "modified", "sha": "a" * 40, "additions": 1, "deletions": 0, "changes": 1, "patch": "@@ -1 +1 @@\n-y\n+x"}]
         files += [{"filename": f"gone/{i}.txt", "status": "removed", "sha": None, "additions": 0, "deletions": 1, "changes": 1}
@@ -425,6 +426,8 @@ class CoverageTest(unittest.TestCase):
         if diff_edit is not None:
             diff = diff_edit(diff)
         (self.stub / "pr.diff").write_text(diff, encoding="utf-8")
+        if diff_bytes is not None:
+            (self.stub / "pr.diff").write_bytes(diff_bytes((self.stub / "pr.diff").read_bytes()))
         (self.stub / "blobs" / ("a" * 40)).write_text("x\n", encoding="utf-8")
         pr = {"number": 7, "title": "t", "body": "b", "user": {"login": "someone"}, "draft": False,
               "changed_files": changed_files, "state": "open", "base": {"ref": "main", "sha": BASE}, "head": {"ref": "f", "sha": head}}
@@ -433,29 +436,39 @@ class CoverageTest(unittest.TestCase):
                         self._env(GH_TOKEN="dummy", PR="7", HEAD_SHA=HEAD, BASE_SHA=BASE))
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
-    def _transcript(self, result: Any = None, read_files_json: bool | str = False) -> Path:
-        """The session's transcript, ending in its result message, which carries the structured result. With
-        read_files_json, it reads files.json first: True returns the whole file numbered as the Read tool shows it, and a
-        string is returned as it is."""
+    def _transcript(self, result: Any = None, read_files_json: bool | str = False, diff: bool | str | list[str] = True,
+                    copies: list[str] | None = None, extra: list[dict[str, Any]] | None = None) -> Path:
+        """The session's transcript, ending in its result message, which carries the structured result. It reads
+        pr.diff (diff=True: the whole file, numbered as the Read tool shows it; a string: that text), then each head copy
+        named in copies (None: every copy under head/). With read_files_json, it reads files.json too: True returns the
+        whole file numbered as the Read tool shows it, and a string is returned as it is."""
         ctx = str(self.ctx)
+
+        def numbered(path: Path) -> str:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.exists() else []
+            return "\n".join(f"{n:6}\t{line}" for n, line in enumerate(lines, start=1))
+
+        def read(n: int, path: str, out: str) -> list[dict[str, Any]]:
+            return [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"t{n}", "name": "Read", "input": {"file_path": path}}]}},
+                    {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"t{n}", "content": out}]}}]
+
         shown = read_files_json
         if shown is True:
-            lines = (self.ctx / "files.json").read_text(encoding="utf-8").splitlines()
-            shown = "\n".join(f"{n:6}\t{line}" for n, line in enumerate(lines, start=1))
-        events = [
-            {"type": "system", "subtype": "init", "tools": ["Read", "Grep", "Glob", "StructuredOutput"],
-             "mcp_servers": [], "permissionMode": "default"},
-            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": f"{ctx}/pr.diff"}}]}},
-            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "diff"}]}},
-            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": f"{ctx}/head/src/a.txt"}}]}},
-            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "content": "x"}]}},
-            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t3", "name": "StructuredOutput", "input": {}}]}},
-        ]
+            shown = numbered(self.ctx / "files.json")
+        if copies is None:
+            head = self.ctx / "head"
+            copies = sorted(p.relative_to(head).as_posix() for p in head.rglob("*") if p.is_file()) if head.is_dir() else []
+        events: list[dict[str, Any]] = [{"type": "system", "subtype": "init", "tools": ["Read", "Grep", "Glob", "StructuredOutput"],
+                                         "mcp_servers": [], "permissionMode": "default"}]
+        pages = [numbered(self.ctx / "pr.diff")] if diff is True else diff if isinstance(diff, list) else [str(diff)]
+        for n, page in enumerate(pages, start=100):
+            events += read(n, f"{ctx}/pr.diff", page)
         if shown is not False:
-            events[3:3] = [
-                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t4", "name": "Read", "input": {"file_path": f"{ctx}/files.json"}}]}},
-                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t4", "content": shown}]}},
-            ]
+            events += read(2, f"{ctx}/files.json", shown)
+        for n, rel in enumerate(copies, start=10):
+            events += read(n, f"{ctx}/head/{rel}", numbered(self.ctx / "head" / rel))
+        events += extra or []
+        events.append({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t3", "name": "StructuredOutput", "input": {}}]}})
         if result is not None:
             events.append({"type": "result", "subtype": "success", "is_error": False, "structured_output": result})
         path = self.tmp / "transcript.json"
@@ -589,7 +602,7 @@ class CoverageTest(unittest.TestCase):
         # The text file is read in full; the binary has no copy and no diff text, so it was never in view.
         (self.stub / "blobs" / ("b" * 40)).write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00")
         self._fetch(changed_files=2, listed=1, extra=[{"filename": "img/logo.png", "status": "modified", "sha": "b" * 40, "additions": 0, "deletions": 0, "changes": 0}])
-        self._assert_blocked("1 of the changed files have no copy under head/")
+        self._assert_blocked("1 of the changed files were not in view")
 
     def test_a_renamed_binary_blocks_an_approve_whether_or_not_it_changed(self) -> None:
         # A renamed binary can change with no line counted and no diff text, so a rename never counts as seen
@@ -602,7 +615,232 @@ class CoverageTest(unittest.TestCase):
             with self.subTest(label):
                 shutil.rmtree(self.ctx, ignore_errors=True)
                 self._fetch(changed_files=2, listed=1, extra=[entry])
-                self._assert_blocked("1 of the changed files have no copy under head/")
+                self._assert_blocked("1 of the changed files were not in view")
+
+    def test_a_removed_binary_blocks_an_approve(self) -> None:
+        # A removed binary's section in pr.diff is only a header, with no lines to count, so it was never in view.
+        self._fetch(changed_files=2, listed=1, extra=[{"filename": "img/old.png", "status": "removed", "sha": None, "additions": 0, "deletions": 0, "changes": 0}])
+        self._assert_blocked("1 of the changed files were not in view")
+
+    def test_a_removed_empty_file_keeps_the_approve(self) -> None:
+        # git's empty blob has nothing to see, so removing an empty file (a .gitkeep) is no gap.
+        self._fetch(changed_files=2, listed=1, extra=[{"filename": "logs/.gitkeep", "status": "removed", "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "additions": 0, "deletions": 0, "changes": 0}])
+        self.assertFalse((self.ctx / "coverage-gap").exists(), (self.ctx / "notes.txt").read_text(encoding="utf-8"))
+        self.assertEqual(self._check("APPROVE")["verdict"], "APPROVE")
+
+    def test_the_read_proof_needs_every_diff_section_and_every_head_copy(self) -> None:
+        # A partial Read of pr.diff that skipped a file's section, or a head copy left unread, doesn't count.
+        (self.stub / "blobs" / ("f" * 40)).write_text("y\n", encoding="utf-8")
+        self._fetch(changed_files=2, listed=1, extra=[{"filename": "src/b.txt", "status": "modified", "sha": "f" * 40, "additions": 1, "deletions": 0, "changes": 1}])
+        self.assertFalse((self.ctx / "coverage-gap").exists())
+        approve = {"verdict": "APPROVE", "summary": "s", "coverage": "c", "findings": []}
+        lines = (self.ctx / "pr.diff").read_text(encoding="utf-8").splitlines()
+        first = "\n".join(f"{n:6}\t{line}" for n, line in enumerate(lines, start=1) if "src/b.txt" not in line)
+        quoted = first + "\n    90\t+diff --git a/src/b.txt b/src/b.txt\n    91\t diff --git a/src/b.txt b/src/b.txt"
+        ctx = str(self.ctx)
+        grep = [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "g1", "name": "Grep", "input": {"pattern": ".", "path": f"{ctx}/head"}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "g1", "content": "Found 2 files\nsrc/a.txt\nsrc/b.txt"}]}}]
+        part_copy = [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "p1", "name": "Read", "input": {"file_path": f"{ctx}/head/src/b.txt", "limit": 0}}]}},
+                     {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "p1", "content": "File has 1 line; none shown."}]}}]
+        for label, kwargs in {"a Read of pr.diff that skipped a file's section": {"diff": first},
+                              "a skipped section whose header is quoted in another file": {"diff": quoted},
+                              "a head copy left unread": {"copies": ["src/a.txt"]},
+                              "a head copy read under a name in other letter case": {"copies": ["src/a.txt", "SRC/B.TXT"]},
+                              "no head copy read": {"copies": []},
+                              "a Grep of head/ that matched, in place of reading the copies": {"copies": [], "extra": grep},
+                              "a head copy read only in part": {"copies": ["src/a.txt"], "extra": part_copy}}.items():
+            with self.subTest(label):
+                run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(self._transcript(approve, **kwargs)), CLAUDE_TOKEN="dummy-claude-token"))
+                self.assertNotEqual(run.returncode, 0, f"{label}: accepted")
+                self.assertIn("returning all of pr.diff", run.stdout + run.stderr)
+        numbered = [f"{n:6}\t{line}" for n, line in enumerate(lines, start=1)]
+        for label, kwargs in {"one Read of the whole diff": {}, "the diff read in two pages": {"diff": ["\n".join(numbered[:3]), "\n".join(numbered[3:])]}}.items():
+            with self.subTest(label):
+                run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(self._transcript(approve, **kwargs)), CLAUDE_TOKEN="dummy-claude-token"))
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_a_head_copy_with_a_backslash_in_its_name_is_read_by_that_name(self) -> None:
+        # On Linux a backslash is part of a name, so "a\\..\\b.txt" is one file, read by exactly that name.
+        (self.stub / "blobs" / ("9" * 40)).write_text("y\n", encoding="utf-8")
+        self._fetch(changed_files=2, listed=1, extra=[{"filename": "src/a\\..\\b.txt", "status": "modified", "sha": "9" * 40, "additions": 1, "deletions": 0, "changes": 1}])
+        if not (self.ctx / "head" / "src" / "a\\..\\b.txt").exists():
+            self.skipTest("this filesystem doesn't keep a backslash in a name")
+        approve = {"verdict": "APPROVE", "summary": "s", "coverage": "c", "findings": []}
+        run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(self._transcript(approve)), CLAUDE_TOKEN="dummy-claude-token"))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_the_read_proof_needs_a_removed_files_lines(self) -> None:
+        # A removed file has no head copy; its removed lines in pr.diff are all there is to see.
+        self._fetch(changed_files=2, listed=2)
+        approve = {"verdict": "APPROVE", "summary": "s", "coverage": "c", "findings": []}
+        lines = (self.ctx / "pr.diff").read_text(encoding="utf-8").splitlines()
+        start = lines.index("diff --git a/gone/0.txt b/gone/0.txt")
+        body = next(n for n in range(start, len(lines)) if lines[n] == "-x") + 1
+        partial = "\n".join(f"{n:6}\t{line}" for n, line in enumerate(lines, start=1) if n != body)
+        run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(self._transcript(approve, diff=partial)), CLAUDE_TOKEN="dummy-claude-token"))
+        self.assertNotEqual(run.returncode, 0, "a Read of pr.diff without a removed file's lines was accepted")
+        self.assertIn("returning all of pr.diff", run.stdout + run.stderr)
+
+    def test_crlf_endings_and_a_leading_bom_still_count_as_read(self) -> None:
+        # The Read tool shows no carriage return and drops a file's leading byte-order mark, so a copy returned
+        # that way is whole. A stray Latin-1 byte before a line break must not merge two lines.
+        cases = {"CRLF endings": b"first\r\nshort\r\n", "a leading BOM": "\ufefffirst\nshort\n".encode("utf-8"),
+                 "a Latin-1 byte ending a line": b"first\xe9\nshort\n"}
+        ctx = str(self.ctx)
+        approve = {"verdict": "APPROVE", "summary": "s", "coverage": "c", "findings": []}
+        for label, raw in cases.items():
+            with self.subTest(label):
+                shutil.rmtree(self.ctx, ignore_errors=True)
+                (self.stub / "blobs" / ("8" * 40)).write_bytes(raw)
+                self._fetch(changed_files=2, listed=1, extra=[{"filename": "src/c.txt", "status": "modified", "sha": "8" * 40, "additions": 1, "deletions": 0, "changes": 1}])
+                first = "first\ufffd" if b"\xe9" in raw else "first"
+                read = [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "w1", "name": "Read", "input": {"file_path": f"{ctx}/head/src/c.txt"}}]}},
+                        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "w1", "content": f"     1\t{first}\n     2\tshort"}]}}]
+                run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(self._transcript(approve, copies=["src/a.txt"], extra=read)), CLAUDE_TOKEN="dummy-claude-token"))
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_a_line_over_2000_characters_is_a_coverage_gap(self) -> None:
+        # The Read tool may not return such a line whole, so no review can show it read it: the change can't be
+        # approved, and the reason says so, while the review that returned the rest still finishes.
+        (self.stub / "blobs" / ("7" * 40)).write_text("z" * 2500 + "\nshort\n", encoding="utf-8")
+        self._fetch(changed_files=2, listed=1, extra=[{"filename": "src/wide.txt", "status": "modified", "sha": "7" * 40, "additions": 1, "deletions": 0, "changes": 1}])
+        self._assert_blocked("The change has a line over 2,000 characters")
+
+    def test_a_long_line_returned_in_part_still_finishes_as_a_block(self) -> None:
+        # The read proof doesn't ask for a line over 2,000 characters, so a Read that returned only its first 2,000
+        # still finishes, and the coverage gap makes the verdict BLOCK.
+        (self.stub / "blobs" / ("7" * 40)).write_text("z" * 2500 + "\nshort\n", encoding="utf-8")
+        self._fetch(changed_files=2, listed=1, extra=[{"filename": "src/wide.txt", "status": "modified", "sha": "7" * 40, "additions": 1, "deletions": 0, "changes": 1}])
+        ctx = str(self.ctx)
+        approve = {"verdict": "APPROVE", "summary": "s", "coverage": "c", "findings": []}
+        cut = [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "w1", "name": "Read", "input": {"file_path": f"{ctx}/head/src/wide.txt"}}]}},
+               {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "w1", "content": "     1\t" + "z" * 2000 + "\n     2\tshort"}]}}]
+        run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(self._transcript(approve, copies=["src/a.txt"], extra=cut)), CLAUDE_TOKEN="dummy-claude-token"))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        posted = json.loads((self.tmp / "github_output").read_text(encoding="utf-8").splitlines()[1])
+        self.assertEqual(posted["verdict"], "BLOCK")
+        self.assertTrue(posted["coverage"].startswith("Not approved: The change has a line over 2,000 characters"), posted["coverage"])
+
+    def test_a_long_line_with_a_stray_byte_is_still_a_gap(self) -> None:
+        # Both steps read the file whole, so a stray invalid byte near a line's end can't make the line measure
+        # 2,000 characters in the fetch step and 2,001 in the read proof (which would skip it with no gap).
+        (self.stub / "blobs" / ("6" * 40)).write_text("short\n", encoding="utf-8")
+        self._fetch(changed_files=2, listed=1, extra=[{"filename": "src/bad.txt", "status": "modified", "sha": "6" * 40, "additions": 1, "deletions": 0, "changes": 1}],
+                    diff_edit=lambda d: d.replace("+++ b/src/bad.txt\n@@ -1 +1 @@\n+x\n", "+++ b/src/bad.txt\n@@ -1 +1 @@\n+" + "z" * 1998 + "@BAD@\n"),
+                    diff_bytes=lambda b: b.replace(b"@BAD@", b"\xe9a"))
+        self._assert_blocked("The change has a line over 2,000 characters")
+        # The same in a copy, with a cut 4-byte sequence before the line break (CRLF), and a plain long line that is
+        # only in pr.diff (a removed file's line).
+        for label, kwargs in {
+            "a stray byte in a copy": {"extra": [{"filename": "src/bad.txt", "status": "modified", "sha": "5" * 40, "additions": 1, "deletions": 0, "changes": 1}]},
+            "a cut byte sequence placed against the reader's boundary": {
+                "extra": [{"filename": "src/edge.c", "status": "modified", "sha": "2" * 40, "additions": 1, "deletions": 0, "changes": 1}],
+                "diff_edit": lambda d: d.replace("+++ b/src/edge.c\n@@ -1 +1 @@\n+x\n", "+++ b/src/edge.c\n@@ -1 +1 @@\n+@EDGE@\n"),
+                "diff_bytes": lambda b: b.replace(b"@EDGE@", EDGE)},
+            "a long line only in pr.diff": {"extra": [{"filename": "gone/long.txt", "status": "removed", "sha": None, "additions": 0, "deletions": 1, "changes": 1}],
+                                            "diff_edit": lambda d: d.replace("+++ b/gone/long.txt\n@@ -1 +1 @@\n-x\n", "+++ b/gone/long.txt\n@@ -1 +1 @@\n-" + "q" * 2500 + "\n")},
+        }.items():
+            with self.subTest(label):
+                shutil.rmtree(self.ctx, ignore_errors=True)
+                (self.stub / "blobs" / ("5" * 40)).write_bytes(b"a" * 1998 + b"\xf0xy\r\nok\r\n")
+                (self.stub / "blobs" / ("2" * 40)).write_bytes(EDGE + b"\nok\n")
+                self._fetch(changed_files=2, listed=1, **kwargs)
+                self._assert_blocked("The change has a line over 2,000 characters")
+
+    def test_a_copy_made_only_of_long_lines_needs_no_read(self) -> None:
+        # The Read tool may refuse a single huge line outright, so such a copy can't be read; the review still
+        # finishes, as a BLOCK for the coverage gap, rather than failing as unfinished.
+        (self.stub / "blobs" / ("4" * 40)).write_text("m" * 5000 + "\n", encoding="utf-8")
+        self._fetch(changed_files=2, listed=1, extra=[{"filename": "dist/app.min.js", "status": "modified", "sha": "4" * 40, "additions": 1, "deletions": 0, "changes": 1}])
+        approve = {"verdict": "APPROVE", "summary": "s", "coverage": "c", "findings": []}
+        run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(self._transcript(approve, copies=["src/a.txt"])), CLAUDE_TOKEN="dummy-claude-token"))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        posted = json.loads((self.tmp / "github_output").read_text(encoding="utf-8").splitlines()[1])
+        self.assertEqual(posted["verdict"], "BLOCK")
+
+    def test_a_line_of_2000_characters_cut_short_is_refused(self) -> None:
+        # Only lines over 2,000 characters are excused; a 2,000-character line must come back whole.
+        (self.stub / "blobs" / ("3" * 40)).write_text("y" * 2000 + "\n", encoding="utf-8")
+        self._fetch(changed_files=2, listed=1, extra=[{"filename": "src/edge.txt", "status": "modified", "sha": "3" * 40, "additions": 1, "deletions": 0, "changes": 1}])
+        self.assertFalse((self.ctx / "coverage-gap").exists())
+        ctx = str(self.ctx)
+        approve = {"verdict": "APPROVE", "summary": "s", "coverage": "c", "findings": []}
+        cut = [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Read", "input": {"file_path": f"{ctx}/head/src/edge.txt"}}]}},
+               {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "     1\t" + "y" * 1999}]}}]
+        run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(self._transcript(approve, copies=["src/a.txt"], extra=cut)), CLAUDE_TOKEN="dummy-claude-token"))
+        self.assertNotEqual(run.returncode, 0, "a 2,000-character line returned cut short counted as read")
+
+    def test_the_long_line_limit_measures_lines_as_the_read_proof_does(self) -> None:
+        # A copy's leading byte-order mark and a trailing carriage return don't count toward the 2,000 characters,
+        # in the copy and in pr.diff alike, so a line of exactly 2,000 is no gap and one of 2,001 is.
+        for label, raw, gap in (("2,000 characters after a BOM, with CRLF", ("\ufeff" + "z" * 2000 + "\r\nshort\r\n").encode("utf-8"), False),
+                                ("2,001 characters after a BOM, with CRLF", ("\ufeff" + "z" * 2001 + "\r\nshort\r\n").encode("utf-8"), True)):
+            with self.subTest(label):
+                shutil.rmtree(self.ctx, ignore_errors=True)
+                (self.stub / "blobs" / ("7" * 40)).write_bytes(raw)
+                width = 1999 if not gap else 2000
+                self._fetch(changed_files=2, listed=1, extra=[{"filename": "src/wide.txt", "status": "modified", "sha": "7" * 40, "additions": 1, "deletions": 0, "changes": 1}],
+                            diff_edit=lambda d: d.replace("+++ b/src/wide.txt\n@@ -1 +1 @@\n+x\n", "+++ b/src/wide.txt\n@@ -1 +1 @@\n+" + "z" * width + "\r\n"))
+                self.assertEqual((self.ctx / "coverage-gap").exists(), gap, (self.ctx / "notes.txt").read_text(encoding="utf-8"))
+
+    def test_the_read_proof_counts_both_sections_of_a_type_change(self) -> None:
+        # A type change writes two sections under one header; returning only the first leaves the second unread.
+        self._fetch(changed_files=4, listed=4, diff_edit=lambda d: d.replace("diff --git a/gone/0.txt b/gone/0.txt\n", "diff --git a/gone/0.txt b/gone/0.txt\nold mode 100644\nnew mode 120000\ndiff --git a/gone/0.txt b/gone/0.txt\n", 1))
+        self.assertFalse((self.ctx / "coverage-gap").exists())
+        approve = {"verdict": "APPROVE", "summary": "s", "coverage": "c", "findings": []}
+        lines = (self.ctx / "pr.diff").read_text(encoding="utf-8").splitlines()
+        second = [n for n, line in enumerate(lines, start=1) if line == "diff --git a/gone/0.txt b/gone/0.txt"][1]
+        partial = "\n".join(f"{n:6}\t{line}" for n, line in enumerate(lines, start=1) if n != second)
+        run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(self._transcript(approve, diff=partial)), CLAUDE_TOKEN="dummy-claude-token"))
+        self.assertNotEqual(run.returncode, 0, "a Read that skipped a type change's second section was accepted")
+        self.assertIn("returning all of pr.diff", run.stdout + run.stderr)
+        arrows = "\n".join(f"{n:6}\u2192{line}" for n, line in enumerate(lines, start=1))
+        for label, diff in {"tab-numbered": True, "arrow-numbered": arrows}.items():
+            with self.subTest(label):
+                run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(self._transcript(approve, diff=diff)), CLAUDE_TOKEN="dummy-claude-token"))
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_a_result_missing_or_mistyping_a_field_is_refused(self) -> None:
+        # The post job would publish a missing field as the text "null", so the whole schema is checked.
+        self._fetch(changed_files=1, listed=1)
+        finding = {"severity": "nit", "category": "other", "path": "src/a.txt", "line": 1, "title": "t", "body": "b"}
+        base = {"verdict": "APPROVE", "summary": "s", "coverage": "c", "findings": [finding]}
+        cases = {
+            "no summary": {k: v for k, v in base.items() if k != "summary"},
+            "no coverage": {k: v for k, v in base.items() if k != "coverage"},
+            "a null summary": {**base, "summary": None},
+            "an extra field": {**base, "extra": "x"},
+            "a finding with no body": {**base, "findings": [{k: v for k, v in finding.items() if k != "body"}]},
+            "a finding with no path": {**base, "findings": [{k: v for k, v in finding.items() if k != "path"}]},
+            "a negative line": {**base, "findings": [{**finding, "line": -1}]},
+            "a fractional line": {**base, "findings": [{**finding, "line": 1.5}]},
+            "a line as text": {**base, "findings": [{**finding, "line": "3"}]},
+            "a title that isn't text": {**base, "findings": [{**finding, "title": ["t"]}]},
+        }
+        for label, result in cases.items():
+            with self.subTest(label):
+                run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(self._transcript(result)), CLAUDE_TOKEN="dummy-claude-token"))
+                self.assertNotEqual(run.returncode, 0, f"{label}: accepted")
+                self.assertIn("Claude returned no valid review", run.stdout + run.stderr)
+        run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(self._transcript(base)), CLAUDE_TOKEN="dummy-claude-token"))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_a_malformed_transcript_never_reaches_the_log(self) -> None:
+        # jq's error message quotes part of the value it failed on, and the transcript isn't screened yet, so the
+        # check step prints only its own fixed error line. The sentinel is made up; it stands for any text.
+        self._fetch(changed_files=1, listed=1)
+        approve = {"verdict": "APPROVE", "summary": "s", "coverage": "c", "findings": []}
+        events = json.loads(self._transcript(approve).read_text(encoding="utf-8"))
+        bad = [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t9", "name": "Read", "input": {"file_path": {"x": "zz-transcript-sentinel-41"}}}]}},
+               {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t9", "content": "x"}]}}]
+        path = self.tmp / "transcript-bad.json"
+        path.write_text(json.dumps(events[:1] + bad + events[1:]), encoding="utf-8")
+        run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(path), CLAUDE_TOKEN="dummy-claude-token"))
+        self.assertNotEqual(run.returncode, 0, "a transcript the read proof can't parse was accepted")
+        # jq quotes a cut-down copy of the value, so no jq error and no fragment of the value may show at all.
+        for fragment in ("jq: error", '{"x"', "zz-transcript"):
+            self.assertNotIn(fragment, run.stdout + run.stderr, "the check step printed part of the unscreened transcript")
+        self.assertIn("::error::", run.stdout + run.stderr)
 
     def test_debug_logging_stops_the_review_before_claude_starts(self) -> None:
         steps = self.wf["jobs"]["review"]["steps"]
@@ -610,8 +848,11 @@ class CoverageTest(unittest.TestCase):
         claude = next(i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("anthropics/claude-code-action"))
         self.assertLess(guard, claude, "the debug guard must run before the Claude step")
         script = _step(self.wf, "review", "Refuse debug logging")
-        self.assertIn("secrets.ACTIONS_RUNNER_DEBUG", str(next(s for s in steps if s.get("name") == "Refuse debug logging").get("env")),
-                      "the guard must also see runner diagnostic logging")
+        # The runner reads these settings with .NET's bool parser, which takes a padded " true " too, so the guard
+        # counts any value but empty or "false" as on. Only fixed text is printed on failure, never the step's env.
+        settings = str((next(s for s in steps if s.get("name") == "Refuse debug logging").get("env") or {}).get("DEBUG_SETTINGS", ""))
+        for name in ("secrets.ACTIONS_RUNNER_DEBUG", "vars.ACTIONS_RUNNER_DEBUG", "secrets.ACTIONS_STEP_DEBUG", "vars.ACTIONS_STEP_DEBUG"):
+            self.assertTrue(f"({name} != '' && {name} != 'false')" in settings, f"the guard must count any {name} but empty or false as on")
         for label, extra in {"a debug re-run": {"RUNNER_DEBUG": "1"}, "step debug for the action": {"ACTIONS_STEP_DEBUG": "true"},
                              "a debug secret or variable": {"DEBUG_SETTINGS": "true"}}.items():
             with self.subTest(label):
@@ -630,8 +871,9 @@ class CoverageTest(unittest.TestCase):
         # GitHub prints a step's env at the top of its log, so the unscreened answer must not travel in one.
         for step in self.wf["jobs"]["review"]["steps"]:
             for key, value in (step.get("env") or {}).items():
-                self.assertNotIn("steps.claude.outputs.structured_output", str(value), f"step env {key} carries Claude's answer")
-        self.assertNotIn("RESULT", next(s for s in self.wf["jobs"]["review"]["steps"] if s.get("id") == "check").get("env") or {})
+                self.assertTrue("steps.claude.outputs.structured_output" not in str(value), f"step env {key} carries Claude's answer")
+        self.assertTrue("RESULT" not in (next(s for s in self.wf["jobs"]["review"]["steps"] if s.get("id") == "check").get("env") or {}),
+                        "the check step's env carries RESULT")
 
     def test_the_check_step_takes_the_answer_from_the_transcript_only(self) -> None:
         self._fetch(changed_files=4, listed=4)
@@ -667,6 +909,9 @@ class CoverageTest(unittest.TestCase):
 # Markdown or HTML (references, escapes, emphasis, links, code spans, tags) or with a control byte inside a
 # reference; the post job must publish each so it shows as written. INVISIBLE hides one
 # with characters that show as nothing; the screen must withhold each.
+# 2,001 characters whose bytes put a cut UTF-8 sequence where a line-by-line reader splits a long line: such a
+# reader counted it short of 2,001.
+EDGE = "\u20ac".encode("utf-8") * 1362 + b"x" + b"\xf0\xf0AA" + b"/" * 633 + b"\\"
 TOKEN = "sk-ant-oat01-" + "Q" * 30
 HIDDEN = {
     "decimal references": "sk&#45;ant&#45;oat01&#45;" + "E" * 20,

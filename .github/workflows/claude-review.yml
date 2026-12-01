@@ -180,10 +180,12 @@ jobs:
       # step sees the same environment the Claude step does. Runner
       # diagnostic logging (ACTIONS_RUNNER_DEBUG) is refused too: its logs
       # are kept with the run. DEBUG_SETTINGS is only true or false, never
-      # a secret's value.
+      # a secret's value. Any value other than empty or "false" counts as on:
+      # the runner reads these with .NET's bool parser, which also takes a
+      # padded " true ", so a spelling this step doesn't know is refused too.
       - name: Refuse debug logging
         env:
-          DEBUG_SETTINGS: ${{ secrets.ACTIONS_RUNNER_DEBUG == 'true' || vars.ACTIONS_RUNNER_DEBUG == 'true' || secrets.ACTIONS_STEP_DEBUG == 'true' || vars.ACTIONS_STEP_DEBUG == 'true' }}
+          DEBUG_SETTINGS: ${{ (secrets.ACTIONS_RUNNER_DEBUG != '' && secrets.ACTIONS_RUNNER_DEBUG != 'false') || (vars.ACTIONS_RUNNER_DEBUG != '' && vars.ACTIONS_RUNNER_DEBUG != 'false') || (secrets.ACTIONS_STEP_DEBUG != '' && secrets.ACTIONS_STEP_DEBUG != 'false') || (vars.ACTIONS_STEP_DEBUG != '' && vars.ACTIONS_STEP_DEBUG != 'false') }}
         run: |
           if [ "${RUNNER_DEBUG:-}" = 1 ] || [ "${ACTIONS_STEP_DEBUG:-}" = true ] || [ "${DEBUG_SETTINGS:-}" = true ]; then
             echo "::error::Debug logging is on, and it would print Claude's unscreened answer to this log. Re-run without debug logging."
@@ -287,7 +289,9 @@ jobs:
           # show part of such a file, or nothing (a binary's diff has no
           # text, and a renamed binary can change with no line counted), so
           # only the head copy counts as the file having been in view. A
-          # removed file needs no copy.
+          # removed file needs no copy when its removed lines are in the diff;
+          # one with none (a binary, whose section is only a header) was never
+          # in view, so it counts too.
           fetched=0
           unseen=0
           no_copy() {
@@ -299,6 +303,10 @@ jobs:
             status=$(jq -r --argjson i "$i" '.[$i].status' "$CONTEXT_DIR/files.json")
             blob=$(jq -r --argjson i "$i" '.[$i].sha // ""' "$CONTEXT_DIR/files.json")
             if [ "$status" = removed ]; then
+              # An empty file (git's empty blob) has nothing to see.
+              if jq -e --argjson i "$i" '(.[$i].additions // 0) + (.[$i].deletions // 0) == 0 and .[$i].sha != "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"' "$CONTEXT_DIR/files.json" >/dev/null; then
+                no_copy "The removed file $shown has no lines in pr.diff (a binary, or an empty file), so its content was not in view."
+              fi
               continue
             fi
             # A control character (a newline, say) would let the shell read
@@ -364,8 +372,36 @@ jobs:
               echo "$gap Count that as a coverage gap: this review cannot approve." >> "$notes"
             fi
           fi
+          # The Read tool may not return a line over 2,000 characters whole
+          # (and can't return one too big for a single Read at all), so no
+          # review can show it read such a line. A copy or a pr.diff line
+          # that long is a coverage gap; the check step then doesn't ask for
+          # those lines back, since the gap already stops an APPROVE.
+          # Lines are measured as the check step compares them: the file read
+          # whole (--rawfile), split at line breaks, a trailing carriage return
+          # dropped, and a copy's leading byte-order mark dropped.
+          # A jq that fails (exit 2 or more) counts as long, so an error can't
+          # pass for "no long line".
+          long=0
+          rc=0
+          jq -ne --rawfile t "$CONTEXT_DIR/pr.diff" 'any($t | split("\n") | .[] | sub("\r$"; ""); length > 2000)' >/dev/null 2>&1 || rc=$?
+          if [ "$rc" -ne 1 ]; then
+            long=1
+          fi
+          while IFS= read -r -d '' f; do
+            rc=0
+            jq -ne --rawfile t "$f" 'any($t | sub("^\ufeff"; "") | split("\n") | .[] | sub("\r$"; ""); length > 2000)' >/dev/null 2>&1 || rc=$?
+            if [ "$rc" -ne 1 ]; then
+              long=1
+            fi
+          done < <(find "$CONTEXT_DIR/head" -type f -print0)
+          if [ "$long" -gt 0 ]; then
+            gap="The change has a line over 2,000 characters, which the Read tool may not return whole, so the review could not show it read all of the change."
+            printf '%s\n' "$gap" >> "$CONTEXT_DIR/coverage-gap"
+            echo "$gap Count that as a coverage gap: this review cannot approve." >> "$notes"
+          fi
           if [ "$unseen" -gt 0 ]; then
-            gap="$unseen of the changed files have no copy under head/ (a binary, a file over 1 MB, one past the 100-copy limit, an unusual name, or a copy that could not be fetched), so the review could not see all of the change."
+            gap="$unseen of the changed files were not in view (no copy under head/: a binary, a file over 1 MB, one past the 100-copy limit, an unusual name, or a copy that could not be fetched; or a removed binary with no lines in pr.diff), so the review could not see all of the change."
             printf '%s\n' "$gap" >> "$CONTEXT_DIR/coverage-gap"
             echo "$gap Count that as a coverage gap: this review cannot approve." >> "$notes"
           fi
@@ -456,34 +492,64 @@ jobs:
           # been screened yet. It is the structured_output of the session's one
           # result message, the same object the action's structured_output
           # output is made from, and only from a result that succeeded.
+          # Every jq that reads the transcript or the answer before the screen
+          # below sends its errors to /dev/null: a jq error message quotes part
+          # of the value it failed on, and that value isn't screened yet. Each
+          # failure prints only this step's own fixed error line.
           RESULT=$(jq -s -c 'if length == 1 and (.[0] | type == "array") then [.[0][] | select(type == "object" and .type == "result")] else [] end | if length == 1 and .[0].subtype == "success" and .[0].is_error == false then .[0].structured_output else null end' "$EXEC_FILE" 2>/dev/null || true)
-          if [ -z "$RESULT" ] || ! jq -e 'type == "object" and (.verdict == "APPROVE" or .verdict == "BLOCK") and (.findings | type == "array")
+          # The whole schema the session was given, checked here rather than
+          # trusted: exactly its four fields and, in each finding, exactly its
+          # six, each of the right type. A missing summary or field would
+          # otherwise reach the post job as the text "null".
+          if [ -z "$RESULT" ] || ! jq -e 'type == "object"
+            and (keys == ["coverage", "findings", "summary", "verdict"])
+            and (.verdict == "APPROVE" or .verdict == "BLOCK")
+            and (.summary | type == "string") and (.coverage | type == "string")
+            and (.findings | type == "array")
             and all(.findings[]; type == "object"
+              and (keys == ["body", "category", "line", "path", "severity", "title"])
               and (.severity | IN("P0", "P1", "P2", "P3", "P4", "nit"))
-              and (.category | IN("security", "bypassable-check", "malformed-input", "test-strength", "correctness", "data-exposure", "governance", "evidence", "content", "other")))' <<<"$RESULT" >/dev/null; then
+              and (.category | IN("security", "bypassable-check", "malformed-input", "test-strength", "correctness", "data-exposure", "governance", "evidence", "content", "other"))
+              and (.path | type == "string") and (.title | type == "string") and (.body | type == "string")
+              and (.line | type == "number" and . >= 0 and . == floor))' <<<"$RESULT" >/dev/null 2>&1; then
             echo "::error::Claude returned no valid review"
             exit 1
           fi
           # An APPROVE needs the change in view. An empty pr.diff with changed
           # files listed means the diff could not be fetched, so part of the
           # change went unseen, which the brief says is a BLOCK.
-          if [ "$(jq -r .verdict <<<"$RESULT")" = APPROVE ] && ! [ -s "$CONTEXT_DIR/pr.diff" ] && [ "$(jq length "$CONTEXT_DIR/files.json")" -gt 0 ]; then
+          if [ "$(jq -r .verdict <<<"$RESULT" 2>/dev/null)" = APPROVE ] && ! [ -s "$CONTEXT_DIR/pr.diff" ] && [ "$(jq length "$CONTEXT_DIR/files.json")" -gt 0 ]; then
             echo "::error::pr.diff is empty although files.json lists changed files, so the review could not see the whole change and its APPROVE is not accepted"
             exit 1
           fi
           # Read proof: a verdict given before reading the change is not a
           # review. Before the message that gives the verdict, the transcript
-          # must show the results (not just the calls) of a successful Read
-          # of pr.diff and, when head/ holds any file, a successful Read
-          # of a head copy or a Grep of them that matched something. Paths
-          # with "." or ".." parts don't count. It also checks that the
-          # session stayed in default permission mode with only the read tools
-          # and no MCP server. It catches an answer given without looking; it
-          # can't prove the reading was careful.
-          need_head=false
-          if [ -n "$(find "$CONTEXT_DIR/head" -type f -print -quit)" ]; then
-            need_head=true
-          fi
+          # must show the results (not just the calls) of successful Reads
+          # that, between them, returned every line of pr.diff and every line
+          # of every copy under head/, each at its own line number: a Read
+          # result numbers its lines, so a skipped page, a skipped section,
+          # or a partial copy shows as a missing number, and a quoted line
+          # elsewhere can't stand in. Reads may come in pages. A copy is
+          # matched by its exact name (no folding of letter case or slashes),
+          # a line's trailing carriage return and a copy's leading byte-order
+          # mark (which the Read tool drops) are ignored, and each line must
+          # come back whole. A line over 2,000 characters isn't asked for: the
+          # fetch step already recorded it as a coverage gap, which stops an
+          # APPROVE. A copy made only of such lines needs no Read at all, since
+          # the Read tool may refuse it. Paths with "." or ".." parts don't
+          # count. It also checks that the session stayed in default
+          # permission mode with only the read tools and no MCP server. It
+          # shows the whole change was returned to the session; it can't
+          # prove the reading was careful.
+          lists=$(mktemp -d)
+          trap 'rm -rf "$lists"' EXIT
+          (cd "$CONTEXT_DIR/head" && find . -type f -print | sed 's:^\./::' | LC_ALL=C sort) > "$lists/copies"
+          # Each copy's text, keyed by its name under head/ (fetched content,
+          # not the transcript). No copy name holds a line break: the fetch
+          # step gives such files no copy.
+          while IFS= read -r f; do
+            jq -n --arg p "$f" --rawfile v "$CONTEXT_DIR/head/$f" '{($p): $v}'
+          done < "$lists/copies" | jq -s 'add // {}' > "$lists/texts.json"
           # A mode or type change can be the whole change, with only a header
           # in pr.diff, so for each file whose mode differs the transcript must
           # also show successful Reads of files.json that returned that file's
@@ -510,32 +576,45 @@ jobs:
                     or ((.message.content | type == "array") and all(.message.content[]; type == "object"))))
                 and all(.[] | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use");
                   (.name | type == "string") and (.name as $n | $ok | index($n) != null))))
-          ' "$EXEC_FILE" >/dev/null; then
+          ' "$EXEC_FILE" >/dev/null 2>&1; then
             echo "::error::The review session did not stay in default permission mode with only Read, Grep, and Glob and no MCP server, so it is not accepted"
             exit 1
           fi
-          if ! jq -e --arg ctx "$CONTEXT_DIR" --argjson need_head "$need_head" --slurpfile files "$CONTEXT_DIR/files.json" '
+          # A long line is excused only when the fetch step recorded the
+          # long-line gap, so this step, not the fetch step alone, decides.
+          long_gap=false
+          if [ -e "$CONTEXT_DIR/coverage-gap" ] && grep -qF 'a line over 2,000 characters' "$CONTEXT_DIR/coverage-gap"; then
+            long_gap=true
+          fi
+          if ! jq -e --arg ctx "$CONTEXT_DIR" --argjson long_gap "$long_gap" --rawfile diff "$CONTEXT_DIR/pr.diff" --slurpfile texts "$lists/texts.json" --slurpfile files "$CONTEXT_DIR/files.json" '
             def norm: gsub("\\\\"; "/") | ascii_downcase;
             def canon: split("/") | all(. != "." and . != "..");
-            def text: if type == "string" then . elif type == "array" then (map(.text? // "") | join("")) else "" end;
+            def text: if type == "string" then . elif type == "array" then (map(.text? // "") | join("\n")) else "" end;
+            def lines: split("\n") | if length > 0 and .[-1] == "" then .[:-1] else . end | map(sub("\r$"; ""));
+            def seen: [.[] | split("\n") | .[] | capture("^ *(?<n>[0-9]+)(\t|\u2192)(?<line>.*)$") | {key: .n, value: (.line | sub("\r$"; ""))}] | from_entries;
+            def covers($got): . as $want | all(range(0; $want | length); ($long_gap and ($want[.] | length) > 2000) or $got[(. + 1 | tostring)] == $want[.]);
             ($ctx | norm) as $c
+            | $ctx as $craw
             | (. as $all | [range(0; length) | select($all[.].type == "assistant" and any($all[.].message.content[]?; .type == "tool_use" and .name == "StructuredOutput"))] | first // ($all | length)) as $end
             | .[0:$end] as $before
             | ([$before[] | select(.type == "user") | .message.content[]? | select(type == "object" and .type == "tool_result" and ((.is_error // false) | not)) | {key: .tool_use_id, value: (.content | text)}] | from_entries) as $done
             | [$before[] | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use")] as $calls
-            | [$calls[] | select(.id != null and $done[.id] != null) | {name, path: (.input.file_path // .input.path // "" | norm), out: $done[.id]}] as $ok
+            | [$calls[] | select(.id != null and $done[.id] != null) | {name, path: (.input.file_path // .input.path // "" | norm), raw: (.input.file_path // .input.path // "" | strings), out: $done[.id]}] as $ok
             | ($files | length == 1 and (.[0] | type == "array" and all(.[]; type == "object"))) as $listed
             | [$files[0][]? | objects | select((.base_mode // "") != "" and (.head_mode // "") != "" and .base_mode != .head_mode) | tojson] as $rows
             | ([$ok[] | select(.name == "Read" and .path == ($c + "/files.json")) | .out] | join("\n")) as $seen
+            | [$ok[] | select(.name == "Read" and (.raw | canon))] as $reads
             | $listed
+              and ($texts | length == 1 and (.[0] | type == "object"))
               and any($ok[]; .name == "Read" and .path == ($c + "/pr.diff"))
+              and ($diff | lines | covers([$ok[] | select(.name == "Read" and .path == ($c + "/pr.diff")) | .out] | seen))
               and all($rows[]; . as $r | $seen | contains($r))
-              and (($need_head | not) or any($ok[];
-                (.path | canon)
-                and ((.name == "Read" and (.path | startswith($c + "/head/")))
-                  or (.name == "Grep" and (.path == ($c + "/head") or (.path | startswith($c + "/head/"))) and (.out | test("^No (matches|files) found") | not)))))
-          ' "$EXEC_FILE" >/dev/null; then
-            echo "::error::The review gave a verdict without reading pr.diff, the changed files, and (when a mode changed) that file's line in files.json, so it is not accepted"
+              and all($texts[0] | to_entries[]; ($craw + "/head/" + .key) as $p
+                | (.value | sub("^\ufeff"; "") | lines) as $want
+                | (any($reads[]; .raw == $p) or ($long_gap and ($want | length > 0) and all($want[]; length > 2000)))
+                and ($want | covers([$reads[] | select(.raw == $p) | .out] | seen)))
+          ' "$EXEC_FILE" >/dev/null 2>&1; then
+            echo "::error::The review gave a verdict without its Reads returning all of pr.diff, every copy under head/ in full, and (when a mode changed) that file's line in files.json, so it is not accepted"
             exit 1
           fi
           if { [ -n "$CLAUDE_TOKEN" ] && grep -qF -- "$CLAUDE_TOKEN" <<<"$RESULT"; } ||
@@ -547,9 +626,9 @@ jobs:
           # recorded that files may be missing, the verdict becomes BLOCK and
           # the coverage line says why; the findings still post. The reason is
           # the workflow's own text, not the session's.
-          if [ -e "$CONTEXT_DIR/coverage-gap" ] && [ "$(jq -r .verdict <<<"$RESULT")" = APPROVE ]; then
+          if [ -e "$CONTEXT_DIR/coverage-gap" ] && [ "$(jq -r .verdict <<<"$RESULT" 2>/dev/null)" = APPROVE ]; then
             echo "::warning::Not approved: the fetch step recorded a coverage gap (see the coverage line)"
-            RESULT=$(jq --rawfile why "$CONTEXT_DIR/coverage-gap" '.verdict = "BLOCK" | .coverage = ("Not approved: " + ($why | split("\n") | map(select(length > 0)) | join(" ")) + " An APPROVE needs the whole change in view. " + (.coverage | tostring))' <<<"$RESULT")
+            RESULT=$(jq --rawfile why "$CONTEXT_DIR/coverage-gap" '.verdict = "BLOCK" | .coverage = ("Not approved: " + ($why | split("\n") | map(select(length > 0)) | join(" ")) + " An APPROVE needs the whole change in view. " + (.coverage | tostring))' <<<"$RESULT" 2>/dev/null)
           fi
           # The post job gets the result in one environment variable, the only
           # way a job's output reaches another job's script without an
@@ -560,7 +639,10 @@ jobs:
           # fields are capped as the post job would cap them and a result
           # still over 120,000 bytes is withheld. Either way the post job
           # reports a BLOCK with no review.
-          compact=$(jq -c '.summary |= (tostring | .[0:4000]) | .coverage |= (tostring | .[0:2000]) | .findings |= map(.title |= (tostring | .[0:200]) | .body |= (tostring | .[0:6000]) | .path |= (tostring | .[0:4096]))' <<<"$RESULT")
+          if ! compact=$(jq -c '.summary |= (tostring | .[0:4000]) | .coverage |= (tostring | .[0:2000]) | .findings |= map(.title |= (tostring | .[0:200]) | .body |= (tostring | .[0:6000]) | .path |= (tostring | .[0:4096]))' <<<"$RESULT" 2>/dev/null); then
+            echo "::error::The review output could not be capped for the post job, so it is withheld"
+            exit 1
+          fi
           bytes=$(printf '%s' "$compact" | wc -c)
           if [ "$bytes" -gt 120000 ]; then
             echo "::error::The review output is $bytes bytes, over the 120,000 the post job can take, so it is withheld"
@@ -583,7 +665,7 @@ jobs:
             | all($raw, ($raw | unseen);
                 (test("sk-ant-[A-Za-z0-9_-]{8,}|gh[opsur]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}") | not)
                 and ($tok == "" or index($tok) == null))
-          ' <<<"$compact" >/dev/null; then
+          ' <<<"$compact" >/dev/null 2>&1; then
             echo "::error::The review output, as GitHub would show it, held a credential-shaped string, so it is withheld"
             exit 1
           fi
