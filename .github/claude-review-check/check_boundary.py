@@ -1,6 +1,7 @@
 """Check a Claude Review workflow file for the credential boundary of the two-job design.
 
 Usage: python3 check_boundary.py <path to claude-review.yml>      (needs PyYAML)
+       python3 check_boundary.py --config <path to claude-review-config.json>
 
 Exit 0: the boundary holds. Exit 1: it doesn't, or the file uses a form this check can't verify, with one
 line per problem (a file with no Claude step is not the reviewed design, so it is exit 1). Exit 2: the file
@@ -45,7 +46,12 @@ mint an OIDC token (id-token permission). For every such job, besides its finger
     with --tools limited to Read, Grep, and Glob, --permission-mode default, --strict-mcp-config given bare,
     --setting-sources user (so no .claude/settings.json in the checkout can add a hook, a statusLine or
     apiKeyHelper command, or an env value, which Claude Code runs whatever --tools says), each
-    allow rule a Read, Grep, or Glob of ./** or the review context folder, and no #, backslash, $, or
+    allow rule a Read, Grep, or Glob of ./** or the review context folder, each of Read, Grep, and Glob
+    denied on every path in PROTECTED_PATHS (.git, where the action writes the job's token, the process and
+    device trees, and Claude's and the CLI's configuration), judged by what each deny rule matches in Claude
+    Code's rule syntax (its root, its literal folders, and whether it takes the whole tree), so another
+    spelling, a wildcard, a . or .. part, or a rule for one tool standing in for another doesn't count, and
+    every deny rule one Read, Grep, or Glob rule per word, and no #, backslash, $, or
     backtick beyond ${{ runner.temp }}, no shell operator, and nothing outside printable ASCII, spaces,
     and newlines (the action's parser and Python's disagree on each; the shell operators are ; | & < >),
     and no empty value.
@@ -53,6 +59,15 @@ Input names and action references compare case-insensitively, and keys that diff
 refused. A file with YAML aliases is refused (exit 2), since aliases can expand without limit. A job that
 holds a write permission therefore never holds the Claude credential, and the job that holds it can't write
 to the repository, give Claude a shell, or load commands from the checkout's settings.
+
+The credential job must also keep a repo's excluded paths from the session: a run step with id exclude, after
+every checkout, deletes them from the working tree, and a run step with id gate, after it and before the change
+is fetched or any Claude step runs, stops a change that touches one. Neither step (nor anything between them)
+may set if or continue-on-error, and every step after the gate must guard on steps.gate.outputs.excluded == ''
+with no continue-on-error so a stop at the gate skips them all while preserving jobs.review.outputs.excluded.
+
+--config validates a repo's .github/claude-review-config.json, the list of paths the review keeps from the
+session, by the rules the workflow applies to it (exit 0 valid, 1 invalid, 2 can't be read); see check_config.
 
 Messages name the key, the line, and the rule broken, never a value from the file: a workflow can hold
 configuration that shouldn't be printed, and these messages go to logs.
@@ -63,10 +78,13 @@ it, and the tests beside this file run this repo's copy of them. It reads the fi
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
 import re
 import shlex
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -77,8 +95,8 @@ except ImportError:  # pragma: no cover - exercised only without PyYAML
     yaml = None  # type: ignore[assignment]
 
 TRIGGERS_SHA256 = "522a7ad662ed9cda3beae1de8bba47bf29dbb53d6df6801a961a2dcf6fbfe332"
-WORKFLOW_SHA256 = "10d7024699f6b92be23a4707750a8e7c1d0fae2781b0757550ca5f05dd67f3ba"
-REVIEW_JOB_SHA256 = "ccbf83298326f9a74ecb4a192c45d02338224e1d7ce308d36e6b4aac9c91647c"
+WORKFLOW_SHA256 = "0e5a6673418ba70094297c051783e3df476e2456e570def00621ccf79987cd2a"
+REVIEW_JOB_SHA256 = "360c90314af270f2818a3aef82389ac48b7a13f9308e26df01775b41f019d1c5"
 RESOLVE_JOB_SHA256 = "852ca34ea57374b3d57c032d5504ac7519c7c122e78eadde1c2339b97c72bb3c"
 SECRETS = re.compile(r"\bsecrets\b", re.IGNORECASE)
 WORKFLOW_TOKEN = re.compile(r"\bsecrets\s*\.\s*github_token\b", re.IGNORECASE)
@@ -105,6 +123,24 @@ BARE_FLAGS = frozenset({"strict-mcp-config"})
 # Flags the pinned action reads out of claude_args by exact name (base-action/src/parse-sdk-options.ts at acfe799, v1.0.286).
 SEPARATE_WORD_FLAGS = frozenset({"model", "setting-sources", "allowedTools", "allowed-tools", "disallowedTools", "disallowed-tools"})
 ALLOW_RULE = re.compile(r"(Read|Grep|Glob)\((\./\*\*|/\$\{\{ runner\.temp \}\}/claude-review/\*\*)\)")
+# Paths every read tool must be denied: the process and device trees, the checkout's .git (the pinned action writes
+# the job's GitHub token into .git/config), and Claude's and the CLI's configuration. Claude Code applies a Read deny
+# to Grep and Glob only best-effort, so each tool needs its own rule, or a rule that means at least as much.
+# Each protected folder is listed both as itself and as its tree: dir/** matches what is inside dir, not dir, and Grep
+# and Glob take a folder as their path, so a search rooted at the folder itself needs its own deny.
+PROTECTED_PATHS = ("//proc", "//proc/**", "//sys", "//sys/**", "//dev", "//dev/**", "./.git", "./.git/**", "~/.claude.json", "~/.claude", "~/.claude/**", "~/.config", "~/.config/**", "~/.ssh", "~/.ssh/**")
+# One deny rule per word: a read tool alone (denied everywhere) or with one path. Anything else (another case, a
+# space, a comma, a nested parenthesis) is a rule this check can't read, and refused.
+DENY_RULE = re.compile(r"(Read|Grep|Glob)(?:\(([^()\s,]+)\))?")
+_GLOB_CHARS = frozenset("*?[]{}!\\")
+# The review config (.github/claude-review-config.json). A path is plain: parts of letters, digits, '.', '_', and '-'
+# joined by '/', with an optional trailing '/' for a folder (both forms protect the path and anything under it). That
+# leaves out wildcards, backslashes, spaces, control and format characters, and anything outside ASCII, so a path also
+# shows as written in the post job's comment.
+CONFIG_PATH = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*/?")
+CONFIG_WHY = ("licensed", "capture", "generated")
+CONFIG_MAX_ENTRIES = 64
+CONFIG_MAX_BYTES = 65536
 
 
 class Malformed(Exception):
@@ -324,6 +360,219 @@ def _claude_args(text: str, where: str, problems: list[str]) -> None:
         for rule in seen.get(name, []):
             if not ALLOW_RULE.fullmatch(rule):
                 problems.append(f"{where}: --{name} allows a rule that is not a Read, Grep, or Glob of ./** or the review context")
+    _deny_list(seen, where, problems)
+
+
+Target = tuple[str, tuple[str, ...], bool]
+
+
+def _deny_target(path: str) -> Target | None:
+    """What a rule's path means in Claude Code's rule syntax: (root, literal parts, whole tree below them), or None
+    when it isn't one fixed file or one whole folder tree. Roots: // is the filesystem root, ~/ the home folder, and
+    ./ or no prefix the working directory. A single leading / is relative to the settings file and ~name another
+    user's home, so neither pins a path here. A part that is empty, . or .., or holds a wildcard or escape is None:
+    the rule would match a different set of paths from the one its spelling suggests."""
+    if path.startswith("//"):
+        root, rest = "/", path[2:]
+    elif path.startswith("~/"):
+        root, rest = "~", path[2:]
+    elif path.startswith("./"):
+        root, rest = ".", path[2:]
+    elif path.startswith(("/", "~")):
+        return None
+    else:
+        root, rest = ".", path
+    parts = rest.split("/")
+    tree = parts[-1] == "**"
+    if tree:
+        parts = parts[:-1]
+    if any(not p or p in (".", "..") or _GLOB_CHARS & set(p) for p in parts):
+        return None
+    if not tree and not parts:
+        return None
+    return root, tuple(parts), tree
+
+
+def _covers(rule: Target, protected: Target) -> bool:
+    """A deny rule covers a protected path when it matches every path the protected one does."""
+    root, parts, tree = rule
+    if root == "/" and not parts and tree:
+        return True  # the whole filesystem
+    p_root, p_parts, p_tree = protected
+    if root != p_root:
+        return False
+    if not tree:
+        return not p_tree and parts == p_parts
+    # dir/** matches what is inside dir, not dir itself.
+    return p_parts[: len(parts)] == parts and (len(p_parts) >= len(parts) if p_tree else len(p_parts) > len(parts))
+
+
+def _deny_list(seen: dict[str, list[str]], where: str, problems: list[str]) -> None:
+    """Every read tool must be denied on every protected path, by what each rule means rather than how it is spelled."""
+    denied: list[tuple[str, Target | None]] = []  # (tool, target); a None target is the tool denied everywhere
+    for name in ("disallowedTools", "disallowed-tools"):
+        for rule in seen.get(name, []):
+            match = DENY_RULE.fullmatch(rule)
+            if not match:
+                problems.append(f"{where}: --{name} has a rule this check can't read (one Read, Grep, or Glob rule per word, with no space or comma)")
+                continue
+            if match.group(2) is None:
+                denied.append((match.group(1), None))
+            else:
+                target = _deny_target(match.group(2))
+                if target is not None:
+                    denied.append((match.group(1), target))
+    for tool in ("Read", "Grep", "Glob"):
+        for path in PROTECTED_PATHS:
+            protected = _deny_target(path)
+            if protected is None or not any(t == tool and (target is None or _covers(target, protected)) for t, target in denied):
+                problems.append(f"{where}: --disallowedTools leaves {tool} allowed on {path}, which holds a token or the session's configuration")
+
+
+def _exclusion_order(steps: list[dict[str, Any]], where: str, problems: list[str]) -> None:
+    """The excluded paths leave the checkout (step exclude), and a change that touches one stops the review (step
+    gate), before the change is fetched or the session starts; every step after the gate must guard on
+    steps.gate.outputs.excluded == '' so a stop at the gate skips them all while keeping job outputs intact."""
+    def by_id(key: str) -> list[int]:
+        low = key.lower()
+        return [i for i, s in enumerate(steps) if isinstance(s.get("id"), str) and s["id"].lower() == low]
+
+    def uses(prefix: str) -> list[int]:
+        return [i for i, s in enumerate(steps) if str(s.get("uses", "")).strip().lower().startswith(prefix)]
+
+    exclude, gate = by_id("exclude"), by_id("gate")
+    if len(exclude) != 1 or "run" not in steps[exclude[0]] or "uses" in steps[exclude[0]]:
+        problems.append(f"{where}: has no single run step with id exclude, which deletes the excluded paths before the session")
+    if len(gate) != 1 or "run" not in steps[gate[0]] or "uses" in steps[gate[0]]:
+        problems.append(f"{where}: has no single run step with id gate, which stops a change that touches an excluded path before the session")
+    if (
+        len(exclude) != 1 or "run" not in steps[exclude[0]] or "uses" in steps[exclude[0]]
+        or len(gate) != 1 or "run" not in steps[gate[0]] or "uses" in steps[gate[0]]
+    ):
+        return
+    claude = uses("anthropics/claude-code-action")
+    fetch = [i for i, s in enumerate(steps) if s.get("name") == "Fetch the change"]
+    if any(i > exclude[0] for i in uses("actions/checkout")):
+        problems.append(f"{where}: a checkout comes after the exclude step, which would put the excluded paths back")
+    if gate[0] < exclude[0]:
+        problems.append(f"{where}: the gate step comes before the exclude step")
+    if not claude or not fetch or any(i < gate[0] for i in claude + fetch):
+        problems.append(f"{where}: the change is fetched, or the Claude step runs, before the gate step (or there is no such step)")
+    if claude and fetch and max(fetch) >= min(claude):
+        problems.append(f"{where}: the change is fetched after the Claude step")
+    for i in range(exclude[0], gate[0] + 1):
+        if "if" in steps[i] or "continue-on-error" in steps[i]:
+            problems.append(f"{where}, step {i + 1}: sets if or continue-on-error, so a stop at the exclude or gate step might not stop it")
+    for i in range(gate[0] + 1, len(steps)):
+        if "continue-on-error" in steps[i]:
+            problems.append(f"{where}, step {i + 1}: sets continue-on-error after the gate step")
+        cond = re.sub(r"^\$\{\{ (.*) \}\}$", r"\1", _norm(steps[i].get("if", "")))
+        if cond != "success() && steps.gate.outputs.excluded == ''":
+            problems.append(f"{where}, step {i + 1}: does not guard against steps.gate.outputs.excluded, so a stop at the gate step might not stop it")
+
+
+class _DuplicateKey(Exception):
+    """A JSON object gives the same key twice."""
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise _DuplicateKey
+    return dict(pairs)
+
+
+def _refuse_constant(_: str) -> Any:
+    raise ValueError("not JSON")  # NaN and Infinity, which Python reads and JSON doesn't define
+
+
+def check_config(path: Path) -> tuple[int, list[str]]:
+    """Validate a review config, as the workflow's exclude step does: exit 0 valid, 1 invalid, 2 can't be read.
+    Messages name the rule broken and the entry's number, never a value from the file."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return 2, ["the review config can't be read"]
+    if stat.S_ISLNK(st.st_mode):
+        return 1, ["the review config is a symlink, not a plain file"]
+    if not stat.S_ISREG(st.st_mode):
+        return 1, ["the review config is not a plain file"]
+    if st.st_size > CONFIG_MAX_BYTES:
+        return 1, ["the review config is larger than 64 KiB"]
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as err:
+        if err.errno == errno.ELOOP:
+            return 1, ["the review config is a symlink, not a plain file"]
+        return 2, ["the review config can't be read"]
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return 1, ["the review config is not a plain file"]
+        chunks: list[bytes] = []
+        total = 0
+        while total <= CONFIG_MAX_BYTES:
+            chunk = os.read(fd, CONFIG_MAX_BYTES + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError:
+        return 2, ["the review config can't be read"]
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    if len(raw) > CONFIG_MAX_BYTES:
+        return 1, ["the review config is larger than 64 KiB"]
+    if not raw.strip():
+        return 1, ["the review config is empty"]
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return 1, ["the review config starts with a byte-order mark"]
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return 1, ["the review config is not valid UTF-8"]
+    try:
+        doc = json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_refuse_constant)
+    except _DuplicateKey:
+        return 1, ["the review config gives the same key twice in one object"]
+    except (ValueError, RecursionError):
+        return 1, ["the review config is not valid JSON (one object)"]
+    if not isinstance(doc, dict) or sorted(doc) != ["excluded", "version"]:
+        return 1, ["the review config must be an object with exactly version and excluded"]
+    problems: list[str] = []
+    version = doc["version"]
+    if type(version) is not int or version != 1:
+        problems.append("version must be the number 1")
+    entries = doc["excluded"]
+    if not isinstance(entries, list) or len(entries) > CONFIG_MAX_ENTRIES:
+        return 1, problems + ["excluded must be a list of at most 64 entries"]
+    seen: set[str] = set()
+    for n, entry in enumerate(entries, start=1):
+        where = f"excluded entry {n}"
+        if not isinstance(entry, dict) or sorted(entry) != ["path", "why"]:
+            problems.append(f"{where} must be an object with exactly path and why")
+            continue
+        if entry["why"] not in CONFIG_WHY or not isinstance(entry["why"], str):
+            problems.append(f"{where}: why must be licensed, capture, or generated")
+        p = entry["path"]
+        if not isinstance(p, str) or not CONFIG_PATH.fullmatch(p):
+            problems.append(f"{where}: path must be a plain relative path: parts of letters, digits, '.', '_', and '-' joined by '/', "
+                            "with an optional trailing '/' for a folder (both forms protect the path and anything under it), "
+                            "and no leading '/', wildcard, backslash, space, or empty part")
+            continue
+        parts = p.rstrip("/").split("/")
+        if any(part in (".", "..") for part in parts):
+            problems.append(f"{where}: path has a . or .. part")
+        if any(part.lower() == ".git" for part in parts):
+            problems.append(f"{where}: path has a .git part")
+        if parts[0].lower() == ".github":
+            problems.append(f"{where}: path is under .github, which holds the review's own files")
+        key = p.rstrip("/").lower()
+        if key in seen:
+            problems.append(f"{where}: path repeats an earlier entry")
+        seen.add(key)
+    return (1, problems) if problems else (0, [])
 
 
 def workflow_digest(node: Any) -> str:
@@ -470,6 +719,7 @@ def _check(path: Path) -> tuple[int, list[str]]:
         steps = job.get("steps")
         if not isinstance(steps, list):
             raise Malformed(f"job {name}: steps is not a list")
+        _exclusion_order([_mapping(s, f"job {name}, step {i + 1}") for i, s in enumerate(steps)], f"job {name}", problems)
         for i, raw_step in enumerate(steps):
             step = _mapping(raw_step, f"job {name}, step {i + 1}")
             if not step:
@@ -481,7 +731,7 @@ def _check(path: Path) -> tuple[int, list[str]]:
             if uses not in REVIEWED_ACTIONS:
                 problems.append(f"{label}: uses is not a reviewed revision of actions/checkout or anthropics/claude-code-action")
                 continue
-            extra_keys = sorted(set(step) - ACTION_STEP_KEYS - ({"env"} if uses.startswith("anthropics/") else set()))
+            extra_keys = sorted(set(step) - ACTION_STEP_KEYS - ({"env", "if"} if uses.startswith("anthropics/") else set()))
             if extra_keys:
                 problems.append(f"{label}: an action step sets {', '.join(extra_keys)}, which this check doesn't allow")
             with_ = _mapping(step.get("with"), f"{label}: with")
@@ -561,8 +811,18 @@ def main(argv: list[str]) -> int:
             stream.reconfigure(errors="backslashreplace")  # type: ignore[union-attr]
         except (AttributeError, ValueError):
             pass
+    if len(argv) >= 2 and argv[1] == "--config":
+        if len(argv) != 3:
+            print("usage: check_boundary.py <path to claude-review.yml>\n       check_boundary.py --config <path to claude-review-config.json>", file=sys.stderr)
+            return 2
+        code, messages = check_config(Path(argv[2]))
+        for line in messages:
+            print(("CONFIG: " if code == 1 else "ERROR: ") + _clean_message(line))
+        if code == 0:
+            print("OK: " + _clean_message(f"{argv[2]} is a valid review config"))
+        return code
     if len(argv) != 2:
-        print("usage: check_boundary.py <path to claude-review.yml>", file=sys.stderr)
+        print("usage: check_boundary.py <path to claude-review.yml>\n       check_boundary.py --config <path to claude-review-config.json>", file=sys.stderr)
         return 2
     code, messages = check(Path(argv[1]))
     for line in messages:

@@ -169,6 +169,7 @@ jobs:
       pull-requests: read
     outputs:
       result: ${{ steps.check.outputs.result }}
+      excluded: ${{ steps.gate.outputs.excluded }}
     steps:
       # With step debug logging on (a re-run with debug logging, or an
       # ACTIONS_STEP_DEBUG secret or variable), the action prints every SDK
@@ -203,9 +204,182 @@ jobs:
           ref: ${{ needs.resolve.outputs.context }}
           fetch-depth: 1
           persist-credentials: false
+      # A repo may keep paths from the review (licensed data, captures,
+      # generated files) in .github/claude-review-config.json, read only from
+      # this checkout, so a PR's own copy counts only once it merges. With no
+      # file there are no exclusions and the review runs as before. A file
+      # that is there but can't be read, or breaks any rule (check_boundary.py
+      # --config names which), stops the review with fixed text; it never
+      # falls back to no exclusions. Each path is plain: parts of letters,
+      # digits, . _ and - joined by /, with an optional trailing / for a folder
+      # (both forms protect the path and anything under it), no . or ..
+      # part, no .git part, and nothing under .github/, so the review's own
+      # files stay in view. Every excluded path (ASCII case-insensitively,
+      # matching the gate) leaves the working tree here, before the session
+      # starts, so no read tool can reach it under any spelling; its blobs stay
+      # only under .git, which every read tool is denied. A link inside, at, or
+      # on the way to the config, any excluded path, or the handoff file is
+      # refused before anything is removed, never followed. Once consumed, the
+      # raw config itself leaves the checkout too, and raw path names travel to
+      # the gate through a private temp file outside the checkout and Claude's
+      # context folder, never through step outputs or step env, and the gate
+      # deletes that file before Claude can start.
+      - name: Keep excluded paths from the review
+        id: exclude
+        env:
+          PATHS_FILE: ${{ runner.temp }}/claude-review-excluded.json
+        run: |
+          set -euo pipefail
+          if [ -L "$PATHS_FILE" ] || [ -d "$PATHS_FILE" ]; then
+            echo "::error::The excluded-path handoff is a link or directory, so it is not used and this review does not run"
+            exit 1
+          fi
+          rm -f -- "$PATHS_FILE"
+          config=.github/claude-review-config.json
+          paths='[]'
+          if [ -L .github ]; then
+            echo "::error::A link is on the way to $config, so it is not followed and this review does not run"
+            exit 1
+          fi
+          if [ -e "$config" ] || [ -L "$config" ]; then
+            bad="::error::$config is not a valid review config (check_boundary.py --config names the rule it breaks), so this review does not run"
+            # A plain file of at most 64 KiB, with no byte-order mark, that
+            # jq gives back byte for byte (so it is valid UTF-8), holding one
+            # JSON object with no key given twice, whose only non-string token
+            # beyond JSON punctuation is the integer 1 (matching Python
+            # json.loads on version: 1, refusing 1e0, +1, 01, 1., and 1.0).
+            # --stream runs before the string-stripping token check so a
+            # malformed 64 KiB file fails immediately in linear time. jq's
+            # errors go to /dev/null: they can quote the file.
+            if [ -L "$config" ] || ! [ -f "$config" ] || ! [ -s "$config" ] || [ "$(stat -c %s "$config")" -gt 65536 ] ||
+              ! jq -jn --rawfile t "$config" '$t | if startswith("\ufeff") then error("bom") else . end' 2>/dev/null | cmp -s - "$config"; then
+              echo "$bad"
+              exit 1
+            fi
+            if ! paths=$(jq -nc --stream '
+              def plain: type == "string" and test("\\A[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/?\\z")
+                and (rtrimstr("/") | split("/") | all(. != "." and . != ".." and ascii_downcase != ".git"))
+                and (rtrimstr("/") | split("/")[0] | ascii_downcase != ".github");
+              [inputs] as $s | [fromstream($s[])] as $d | $d[0] as $c
+              | if ($d | length) == 1 and ($c | type) == "object" and ($c | [tostream]) == $s
+                  and ($c | keys) == ["excluded", "version"]
+                  and ($c.version | type) == "number" and ($c.version | tojson) == "1"
+                  and ($c.excluded | type) == "array" and ($c.excluded | length) <= 64
+                  and all($c.excluded[]; type == "object" and keys == ["path", "why"]
+                    and (.path | plain) and (.why | IN("licensed", "capture", "generated")))
+                  and ([$c.excluded[].path | rtrimstr("/") | ascii_downcase] | length == (unique | length))
+                then [$c.excluded[].path | rtrimstr("/")] else error("invalid") end' "$config" 2>/dev/null) ||
+              ! jq -ne --rawfile t "$config" '$t | gsub("\"(?:[^\"\\\\]|\\\\.)*\""; "\"\"") | test("\\A[ \\t\\r\\n{}\\[\\]:,\"]*1[ \\t\\r\\n{}\\[\\]:,\"]*\\z")' >/dev/null 2>&1; then
+              echo "$bad"
+              exit 1
+            fi
+          fi
+          shopt -s nullglob dotglob
+          walk_excluded() {
+            local mode="$1" dir="$2" idx="$3" last="$4" want entry base link_inside
+            local LC_ALL=C
+            want="${parts[$idx],,}"
+            for entry in "$dir"/*; do
+              base="${entry##*/}"
+              if [ "$base" = . ] || [ "$base" = .. ] || [ "${base,,}" != "$want" ]; then
+                continue
+              fi
+              if [ -L "$entry" ]; then
+                echo "::error::A link is at or on the way to an excluded path, so it is not followed and this review does not run"
+                exit 1
+              fi
+              if [ "$idx" -eq "$last" ]; then
+                if [ "$mode" = check ]; then
+                  if [ -d "$entry" ]; then
+                    if ! link_inside=$(find "$entry" -type l -print -quit) || [ -n "$link_inside" ]; then
+                      echo "::error::A link is inside an excluded path (or it could not be inspected), so it is not followed and this review does not run"
+                      exit 1
+                    fi
+                  fi
+                else
+                  rm -rf -- "$entry"
+                  if [ -e "$entry" ] || [ -L "$entry" ]; then
+                    echo "::error::An excluded path could not be removed from the checkout, so this review does not run"
+                    exit 1
+                  fi
+                fi
+              elif [ -d "$entry" ]; then
+                walk_excluded "$mode" "$entry" "$((idx + 1))" "$last"
+              fi
+            done
+          }
+          for mode in check delete; do
+            while IFS= read -r p; do
+              IFS=/ read -ra parts <<<"$p"
+              walk_excluded "$mode" . 0 "$((${#parts[@]} - 1))"
+            done < <(jq -r '.[]' <<<"$paths")
+          done
+          if [ -e "$config" ]; then
+            rm -f -- "$config"
+            if [ -e "$config" ] || [ -L "$config" ]; then
+              echo "::error::The review config could not be removed from the checkout, so this review does not run"
+              exit 1
+            fi
+          fi
+          (umask 077 && printf '%s\n' "$paths" > "$PATHS_FILE")
+      # A change that touches an excluded path, by its name, its previous
+      # name on a rename, or an ancestor path such as a submodule gitlink
+      # (letter case aside), never reaches the session: cutting those files
+      # out of the diff could slip and send the very text the exclusion keeps
+      # out. This step sets outputs.excluded (withholding credential-shaped
+      # names) and exits 0 so GitHub Actions preserves jobs.review.outputs for
+      # the post job, while every later step in this job checks excluded == ''
+      # and is skipped; no head/ copy or pr.diff is made, and the post job
+      # posts BLOCK and fails the run. With exclusions, a list of changed
+      # files that may be cut short (the compare API stops at 300) stops the
+      # review too. With none, it does nothing.
+      - name: Stop a change that touches an excluded path
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.resolve.outputs.number }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head }}
+          BASE_SHA: ${{ needs.resolve.outputs.base }}
+          PATHS_FILE: ${{ runner.temp }}/claude-review-excluded.json
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"; rm -f -- "$PATHS_FILE"' EXIT
+          if [ ! -f "$PATHS_FILE" ] || [ -L "$PATHS_FILE" ]; then
+            echo "::error::The excluded-path list is missing, so this review does not run"
+            exit 1
+          fi
+          if [ "$(jq -r 'if type == "array" then length else "bad" end' "$PATHS_FILE" 2>/dev/null)" = 0 ]; then
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" > "$work/pr.json"
+          gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" --jq '[.files[] | {filename, previous_filename}]' > "$work/files.json"
+          if ! jq -e --slurpfile files "$work/files.json" --arg head "$HEAD_SHA" --arg base "$BASE_SHA" '
+            .head.sha == $head and .base.sha == $base
+            and (.changed_files | type) == "number" and .changed_files == ($files[0] | length) and ($files[0] | length) < 300
+          ' "$work/pr.json" >/dev/null 2>&1; then
+            echo "::error::The change's full list of files could not be read, so it can't be shown to stay clear of the paths this repo keeps from automated review. A person must review it."
+            exit 1
+          fi
+          hits=$(jq -c --slurpfile paths "$PATHS_FILE" '
+            if ($paths | length) == 1 and ($paths[0] | type) == "array" and all($paths[0][]; type == "string") then
+              [.[] | .filename, .previous_filename | strings | ascii_downcase] as $names
+              | [$paths[0][] | select(ascii_downcase as $p | any($names[]; . as $n | $n == $p or ($n | startswith($p + "/")) or ($p | startswith($n + "/"))))]
+            else error("bad") end
+          ' "$work/files.json")
+          if [ "$hits" != "[]" ]; then
+            if jq -e 'all(.[], join(""), join(", "); test("sk-ant-[A-Za-z0-9_-]{8,}|gh[opsur]_[A-Za-z0-9_.-]{20,}|github_pat_[A-Za-z0-9_]{20,}") | not)' <<<"$hits" >/dev/null 2>&1; then
+              echo "excluded=$hits" >> "$GITHUB_OUTPUT"
+            else
+              echo "excluded=withheld" >> "$GITHUB_OUTPUT"
+            fi
+            echo "::notice::The change touches paths this repo keeps from automated review, so it is not sent to Claude. A person must review it."
+            exit 0
+          fi
       # The change, as data, outside the working directory so no CLAUDE.md,
       # .claude/ settings, or skills inside it load. Nothing here is run.
       - name: Fetch the change
+        if: ${{ success() && steps.gate.outputs.excluded == '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ needs.resolve.outputs.number }}
@@ -323,6 +497,14 @@ jobs:
                 continue
                 ;;
             esac
+            # The Read tool shows a notebook as cells, not as its JSON text, so
+            # no Read can return its copy line by line.
+            case "$path" in
+              *.[iI][pP][yY][nN][bB])
+                no_copy "head/ has no copy of $shown: the Read tool shows a notebook as cells, not as its text. Review it from pr.diff."
+                continue
+                ;;
+            esac
             if [ "$fetched" -ge 100 ]; then
               no_copy "head/ has no copy of $shown: copies stop at 100 files. Review it from pr.diff."
               continue
@@ -382,17 +564,29 @@ jobs:
           # dropped, and a copy's leading byte-order mark dropped.
           # A jq that fails (exit 2 or more) counts as long, so an error can't
           # pass for "no long line".
+          # Bytes that aren't valid UTF-8 come back from --rawfile, and from the
+          # Read tool, as replacement characters, so a Read of such a file
+          # matches the check step's text while its real bytes were never in
+          # view. A file that --rawfile doesn't give back byte for byte is a
+          # coverage gap; a jq that fails counts the same.
           long=0
+          lossy=0
           rc=0
           jq -ne --rawfile t "$CONTEXT_DIR/pr.diff" 'any($t | split("\n") | .[] | sub("\r$"; ""); length > 2000)' >/dev/null 2>&1 || rc=$?
           if [ "$rc" -ne 1 ]; then
             long=1
+          fi
+          if ! jq -jn --rawfile t "$CONTEXT_DIR/pr.diff" '$t' 2>/dev/null | cmp -s - "$CONTEXT_DIR/pr.diff"; then
+            lossy=1
           fi
           while IFS= read -r -d '' f; do
             rc=0
             jq -ne --rawfile t "$f" 'any($t | sub("^\ufeff"; "") | split("\n") | .[] | sub("\r$"; ""); length > 2000)' >/dev/null 2>&1 || rc=$?
             if [ "$rc" -ne 1 ]; then
               long=1
+            fi
+            if ! jq -jn --rawfile t "$f" '$t' 2>/dev/null | cmp -s - "$f"; then
+              lossy=1
             fi
           done < <(find "$CONTEXT_DIR/head" -type f -print0)
           if [ "$long" -gt 0 ]; then
@@ -401,13 +595,19 @@ jobs:
             echo "$gap Count that as a coverage gap: this review cannot approve." >> "$notes"
           fi
           if [ "$unseen" -gt 0 ]; then
-            gap="$unseen of the changed files were not in view (no copy under head/: a binary, a file over 1 MB, one past the 100-copy limit, an unusual name, or a copy that could not be fetched; or a removed binary with no lines in pr.diff), so the review could not see all of the change."
+            gap="$unseen of the changed files were not in view (no copy under head/: a binary, a notebook, a file over 1 MB, one past the 100-copy limit, an unusual name, or a copy that could not be fetched; or a removed binary with no lines in pr.diff), so the review could not see all of the change."
+            printf '%s\n' "$gap" >> "$CONTEXT_DIR/coverage-gap"
+            echo "$gap Count that as a coverage gap: this review cannot approve." >> "$notes"
+          fi
+          if [ "$lossy" -gt 0 ]; then
+            gap="The change has bytes that aren't valid UTF-8 (in pr.diff or a copy under head/), which the Read tool shows as replacement characters, so the review could not see all of the change."
             printf '%s\n' "$gap" >> "$CONTEXT_DIR/coverage-gap"
             echo "$gap Count that as a coverage gap: this review cannot approve." >> "$notes"
           fi
           echo "Fetched $count changed files for PR #$PR at $HEAD_SHA"
       - name: Build the review prompt
         id: prompt
+        if: ${{ success() && steps.gate.outputs.excluded == '' }}
         env:
           PR: ${{ needs.resolve.outputs.number }}
           HEAD_SHA: ${{ needs.resolve.outputs.head }}
@@ -453,12 +653,19 @@ jobs:
       # (/${{ runner.temp }}/claude-review/**, where the leading / combines with
       # runner.temp's leading / into Claude Code's // filesystem-root prefix),
       # leaving the rest of $HOME, $RUNNER_TEMP, and the host unapproved.
-      # --disallowedTools explicitly denies process/device trees, .git, and
-      # Claude/CLI config files including ~/.claude.json (not ~/**, because on
-      # ubuntu-latest both $GITHUB_WORKSPACE and $RUNNER_TEMP live under $HOME,
-      # and deny rules override allow rules), and the check step below
-      # withholds any output that holds a credential anyway.
+      # --disallowedTools denies each of Read, Grep, and Glob on the
+      # process/device trees, .git, and Claude/CLI config files (each folder
+      # as itself and as its tree, since Grep and Glob take a folder as their
+      # path and dir/** doesn't match dir itself), including
+      # ~/.claude.json (not ~/**, because on ubuntu-latest both
+      # $GITHUB_WORKSPACE and $RUNNER_TEMP live under $HOME, and deny rules
+      # override allow rules). Each tool gets its own rule: Claude Code
+      # applies a Read deny to Grep and Glob only best-effort, and the action
+      # writes this job's GitHub token into .git/config. check_boundary.py
+      # refuses a list that leaves any read tool on any of these paths. The
+      # check step below withholds any output that holds a credential anyway.
       - id: claude
+        if: ${{ success() && steps.gate.outputs.excluded == '' }}
         uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67 # v1.0.286
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -472,10 +679,11 @@ jobs:
             --strict-mcp-config
             --setting-sources user
             --allowedTools "Read(./**)" "Grep(./**)" "Glob(./**)" "Read(/${{ runner.temp }}/claude-review/**)" "Grep(/${{ runner.temp }}/claude-review/**)" "Glob(/${{ runner.temp }}/claude-review/**)"
-            --disallowedTools "Read(//proc/**)" "Read(//sys/**)" "Read(//dev/**)" "Read(./.git/**)" "Read(~/.claude.json)" "Read(~/.claude/**)" "Read(~/.config/**)" "Read(~/.ssh/**)"
+            --disallowedTools "Read(//proc)" "Read(//proc/**)" "Read(//sys)" "Read(//sys/**)" "Read(//dev)" "Read(//dev/**)" "Read(./.git)" "Read(./.git/**)" "Read(~/.claude.json)" "Read(~/.claude)" "Read(~/.claude/**)" "Read(~/.config)" "Read(~/.config/**)" "Read(~/.ssh)" "Read(~/.ssh/**)" "Grep(//proc)" "Grep(//proc/**)" "Grep(//sys)" "Grep(//sys/**)" "Grep(//dev)" "Grep(//dev/**)" "Grep(./.git)" "Grep(./.git/**)" "Grep(~/.claude.json)" "Grep(~/.claude)" "Grep(~/.claude/**)" "Grep(~/.config)" "Grep(~/.config/**)" "Grep(~/.ssh)" "Grep(~/.ssh/**)" "Glob(//proc)" "Glob(//proc/**)" "Glob(//sys)" "Glob(//sys/**)" "Glob(//dev)" "Glob(//dev/**)" "Glob(./.git)" "Glob(./.git/**)" "Glob(~/.claude.json)" "Glob(~/.claude)" "Glob(~/.claude/**)" "Glob(~/.config)" "Glob(~/.config/**)" "Glob(~/.ssh)" "Glob(~/.ssh/**)"
             --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","summary","coverage","findings"],"properties":{"verdict":{"type":"string","enum":["APPROVE","BLOCK"]},"summary":{"type":"string"},"coverage":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["severity","category","path","line","title","body"],"properties":{"severity":{"type":"string","enum":["P0","P1","P2","P3","P4","nit"]},"category":{"type":"string","enum":["security","bypassable-check","malformed-input","test-strength","correctness","data-exposure","governance","evidence","content","other"]},"path":{"type":"string"},"line":{"type":"integer","minimum":0},"title":{"type":"string"},"body":{"type":"string"}}}}}}'
       - name: Check the review output
         id: check
+        if: ${{ success() && steps.gate.outputs.excluded == '' }}
         env:
           EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
           CONTEXT_DIR: ${{ runner.temp }}/claude-review
@@ -523,8 +731,12 @@ jobs:
             exit 1
           fi
           # Read proof: a verdict given before reading the change is not a
-          # review. Before the message that gives the verdict, the transcript
-          # must show the results (not just the calls) of successful Reads
+          # review. Before the message that gives the verdict (its
+          # StructuredOutput call, and the session's result message, whichever
+          # comes first), the transcript must show the results (not just the
+          # calls, and each result after its own call, matched by an id that
+          # is a nonempty string used by one call and one successful result,
+          # so no result counts for two calls) of successful Reads
           # that, between them, returned every line of pr.diff and every line
           # of every copy under head/, each at its own line number: a Read
           # result numbers its lines, so a skipped page, a skipped section,
@@ -595,11 +807,16 @@ jobs:
             def covers($got): . as $want | all(range(0; $want | length); ($long_gap and ($want[.] | length) > 2000) or $got[(. + 1 | tostring)] == $want[.]);
             ($ctx | norm) as $c
             | $ctx as $craw
-            | (. as $all | [range(0; length) | select($all[.].type == "assistant" and any($all[.].message.content[]?; .type == "tool_use" and .name == "StructuredOutput"))] | first // ($all | length)) as $end
-            | .[0:$end] as $before
-            | ([$before[] | select(.type == "user") | .message.content[]? | select(type == "object" and .type == "tool_result" and ((.is_error // false) | not)) | {key: .tool_use_id, value: (.content | text)}] | from_entries) as $done
-            | [$before[] | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use")] as $calls
-            | [$calls[] | select(.id != null and $done[.id] != null) | {name, path: (.input.file_path // .input.path // "" | norm), raw: (.input.file_path // .input.path // "" | strings), out: $done[.id]}] as $ok
+            | . as $all
+            | ([range(0; length) | select($all[.].type == "assistant" and any($all[.].message.content[]?; .type == "tool_use" and .name == "StructuredOutput"))]
+                + [range(0; length) | select($all[.].type == "result")] + [length] | min) as $end
+            | [range(0; $end) as $i | $all[$i] | select(.type == "assistant") | .message.content[]? | select(type == "object" and .type == "tool_use") | . + {at: $i}] as $calls
+            | [range(0; $end) as $i | $all[$i] | select(.type == "user") | .message.content[]? | select(type == "object" and .type == "tool_result" and ((.is_error // false) | not)) | {id: .tool_use_id, at: $i, out: (.content | text)}] as $results
+            | ([$calls[] | .id | strings | select(length > 0)] | group_by(.) | map(select(length == 1) | .[0])) as $one_call
+            | ([$results[] | .id | strings | select(length > 0)] | group_by(.) | map(select(length == 1) | .[0])) as $one_result
+            | [$calls[] | . as $call | select(any($one_call[]; . == $call.id) and any($one_result[]; . == $call.id))
+                | ([$results[] | select(.id == $call.id and .at > $call.at)] | first) as $r | select($r != null)
+                | {name: $call.name, path: ($call.input.file_path // $call.input.path // "" | norm), raw: ($call.input.file_path // $call.input.path // "" | strings), out: $r.out}] as $ok
             | ($files | length == 1 and (.[0] | type == "array" and all(.[]; type == "object"))) as $listed
             | [$files[0][]? | objects | select((.base_mode // "") != "" and (.head_mode // "") != "" and .base_mode != .head_mode) | tojson] as $rows
             | ([$ok[] | select(.name == "Read" and .path == ($c + "/files.json")) | .out] | join("\n")) as $seen
@@ -617,8 +834,12 @@ jobs:
             echo "::error::The review gave a verdict without its Reads returning all of pr.diff, every copy under head/ in full, and (when a mode changed) that file's line in files.json, so it is not accepted"
             exit 1
           fi
+          # GitHub tokens: the legacy prefix + 36 alphanumerics, and the
+          # stateless installation token, ghs_APPID_JWT (an underscore after
+          # the app ID, then a JWT of base64url parts joined by dots), so after
+          # the prefix the pattern also takes _ . and -.
           if { [ -n "$CLAUDE_TOKEN" ] && grep -qF -- "$CLAUDE_TOKEN" <<<"$RESULT"; } ||
-            grep -qE 'sk-ant-[A-Za-z0-9_-]{8,}|gh[opsur]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}' <<<"$RESULT"; then
+            grep -qE 'sk-ant-[A-Za-z0-9_-]{8,}|gh[opsur]_[A-Za-z0-9_.-]{20,}|github_pat_[A-Za-z0-9_]{20,}' <<<"$RESULT"; then
             echo "::error::The review output held a credential-shaped string, so it is withheld"
             exit 1
           fi
@@ -656,14 +877,24 @@ jobs:
           # text that leaves this job, with those characters removed the
           # same way (`unseen`, kept identical in both jobs), is what readers
           # will see. The credential patterns and the Claude token are
-          # matched against it, after every transform above. Anything that
-          # matches is withheld.
+          # matched against it, after every transform above, and against it
+          # with its lines joined: CRLF, a lone CR (the renderer and the post
+          # job's clean() treat it as a line break), U+2028, and U+2029 count
+          # as line breaks, and each line's leading and trailing space
+          # characters (any Unicode space, NBSP included) are removed; split,
+          # joined, and trimmed from the start only (a line is reversed to
+          # trim its end), so the time stays linear. This reads the answer as
+          # the post job's log shows it (its env holds the JSON as it leaves
+          # here); what the post job publishes is screened again there, body
+          # by body, as it is laid out. Anything that matches is withheld.
           if ! jq -e '
             def unseen: gsub("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]+"; "") | gsub("(?:\\p{Cf}|\\p{Default_Ignorable_Code_Point})+"; "");
+            def joined: reduce ("\r\n", "\r", "\u2028", "\u2029") as $b (.; split($b) | join("\n"))
+              | split("\n") | map(sub("^[\\s\\p{Zs}]+"; "") | explode | reverse | implode | sub("^[\\s\\p{Zs}]+"; "") | explode | reverse | implode) | join("");
             ([.. | strings] | join("\n")) as $raw
             | (env.CLAUDE_TOKEN // "") as $tok
-            | all($raw, ($raw | unseen);
-                (test("sk-ant-[A-Za-z0-9_-]{8,}|gh[opsur]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}") | not)
+            | all($raw, ($raw | unseen), ($raw | unseen | joined);
+                (test("sk-ant-[A-Za-z0-9_-]{8,}|gh[opsur]_[A-Za-z0-9_.-]{20,}|github_pat_[A-Za-z0-9_]{20,}") | not)
                 and ($tok == "" or index($tok) == null))
           ' <<<"$compact" >/dev/null 2>&1; then
             echo "::error::The review output, as GitHub would show it, held a credential-shaped string, so it is withheld"
@@ -695,6 +926,7 @@ jobs:
           BASE_SHA: ${{ needs.resolve.outputs.base }}
           REVIEW_RESULT: ${{ needs.review.result }}
           RESULT: ${{ needs.review.outputs.result }}
+          EXCLUDED: ${{ needs.review.outputs.excluded }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -714,6 +946,68 @@ jobs:
             exit 1
           fi
           title="Claude review (Opus) at $HEAD_SHA"
+          # Each body is screened again exactly as it is about to be posted,
+          # after every step below (escapes, cuts, the summary's layout), so
+          # nothing reaches the PR that the patterns would refuse. clean()'s
+          # backslash escapes are undone first (doubled backslashes become one
+          # literal backslash and single escape backslashes are dropped), so
+          # the screen reads what a reader sees, with lines joined as the
+          # review job joins them; each pass is a split, never a regex with
+          # many matches, so it stays linear. Every piece of
+          # text this job adds (labels, list numbers, separators) is built
+          # between two control characters, which clean() and unseen remove
+          # from Claude's text, so each body also has a projection: the same
+          # body with this job's text, and the spaces around it, taken out,
+          # leaving Claude's text in the order and form a reader sees it,
+          # each field's edge against the next. Both are screened, so a
+          # credential split across two fields a reader sees together in one
+          # body is found whatever this job put between them. Only bodies are
+          # rewritten; an inline comment's path goes to the API unchanged. A
+          # body that fails is not posted: the run posts the fixed BLOCK and
+          # fails. (A split across two separate comments is not joined.)
+          screened() {
+            jq -e '
+              def unseen: gsub("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]+"; "") | gsub("(?:\\p{Cf}|\\p{Default_Ignorable_Code_Point})+"; "");
+              def joined: reduce ("\r\n", "\r", "\u2028", "\u2029") as $b (.; split($b) | join("\n"))
+                | split("\n") | map(sub("^[\\s\\p{Zs}]+"; "") | explode | reverse | implode | sub("^[\\s\\p{Zs}]+"; "") | explode | reverse | implode) | join("");
+              [.body?, .comments[]?.body?] | map(strings | split("\\\\") | map(split("\\") | join("")) | join("\\") | unseen)
+              | all(.[]; all(., joined; test("sk-ant-[A-Za-z0-9_-]{8,}|gh[opsur]_[A-Za-z0-9_.-]{20,}|github_pat_[A-Za-z0-9_]{20,}") | not))
+            ' "$1" >/dev/null 2>&1
+          }
+          # The marked body, then the body without the marks and its projection.
+          checked() {
+            jq 'def trim: sub("^[\\s\\p{Zs}]+"; "") | explode | reverse | implode | sub("^[\\s\\p{Zs}]+"; "") | explode | reverse | implode;
+              def projected: split("\u0001") | .[0:1] + (.[1:] | map(split("\u0002") | .[1:] | join(""))) | map(trim) | join("");
+              (.body |= (if type == "string" then projected else . end)) | (.comments[]?.body |= (if type == "string" then projected else . end))' "$1" > "$1.projection"
+            jq 'def plain: split("\u0001") | join("") | split("\u0002") | join("");
+              (.body |= (if type == "string" then plain else . end)) | (.comments[]?.body |= (if type == "string" then plain else . end))' "$1" > "$1.plain"
+            mv "$1.plain" "$1"
+            { screened "$1" && screened "$1.projection"; } || withheld
+          }
+          withheld() {
+            jq -n --arg title "$title" --arg run "$RUN_URL" '{body: ($title + ": BLOCK\n\nThe review output, as it would be posted, held a credential-shaped string, so it is withheld. Run log: " + $run)}' > "$work/withheld.json"
+            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --input "$work/withheld.json" >/dev/null
+            echo "::error::A body about to be posted held a credential-shaped string, so it is withheld"
+            exit 1
+          }
+          # The review job's gate stopped a change that touches paths this repo
+          # keeps from automated review, before anything reached Claude. The
+          # paths named are main's config entries, which hold only letters,
+          # digits, . _ - and /, so they show as written in a code span, unless
+          # any entry is credential-shaped, in which case the names are withheld.
+          if [ -n "${EXCLUDED:-}" ]; then
+            if [ "$EXCLUDED" != withheld ] &&
+              jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and test("\\A[A-Za-z0-9._/-]+\\z"))' <<<"$EXCLUDED" >/dev/null 2>&1 &&
+              jq -n --arg title "$title" --arg run "$RUN_URL" --argjson paths "$EXCLUDED" '{body: ($title + ": BLOCK\n\nThis change touches paths this repository keeps from automated review, so it was not sent to Claude: " + ([$paths[] | "`" + . + "`"] | join(", ")) + ". A person must review it. Run log: " + $run)}' > "$work/summary.json" &&
+              screened "$work/summary.json"; then
+              :
+            else
+              jq -n --arg title "$title" --arg run "$RUN_URL" '{body: ($title + ": BLOCK\n\nThis change touches paths this repository keeps from automated review, so it was not sent to Claude (path names withheld). A person must review it. Run log: " + $run)}' > "$work/summary.json"
+            fi
+            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --input "$work/summary.json" >/dev/null
+            echo "::error::Posted BLOCK: the change touches paths this repo keeps from automated review"
+            exit 1
+          fi
           if [ "$REVIEW_RESULT" != success ] || [ -z "$RESULT" ]; then
             jq -n --arg title "$title" --arg run "$RUN_URL" --arg pr "$PR" '{body: ($title + ": BLOCK\n\nThe review did not finish, or its output failed the check, so this head has no Claude review. One common cause: the action reviews only for a person, so a run a bot or app account started stops it. Run log: " + $run + "\n\nTo review again: `gh workflow run claude-review.yml -f pr=" + $pr + "`")}' > "$work/summary.json"
             gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --input "$work/summary.json" >/dev/null
@@ -762,7 +1056,8 @@ jobs:
           jq '[.findings | to_entries[] | select(.value.line > 0) | .key]' "$work/review.json" > "$work/inline.json"
           echo '[]' > "$work/anchored.json"
           if [ "$(jq length "$work/inline.json")" -gt 0 ]; then
-            jq --arg head "$HEAD_SHA" --arg title "$title" '{commit_id: $head, event: "COMMENT", body: ($title + ": inline findings. The summary comment has the verdict."), comments: [.findings | to_entries[] | select(.value.line > 0) | {path: .value.path, line: .value.line, side: "RIGHT", body: ("**[" + .value.severity + "] " + .value.title + "**\n\n" + .value.body)}]}' "$work/review.json" > "$work/inline-review.json"
+            jq --arg head "$HEAD_SHA" --arg title "$title" 'def M(s): "\u0001" + s + "\u0002"; {commit_id: $head, event: "COMMENT", body: M($title + ": inline findings. The summary comment has the verdict."), comments: [.findings | to_entries[] | select(.value.line > 0) | {path: .value.path, line: .value.line, side: "RIGHT", body: (M("**[" + .value.severity + "] ") + .value.title + M("**\n\n") + .value.body)}]}' "$work/review.json" > "$work/inline-review.json"
+            checked "$work/inline-review.json"
             if gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" --input "$work/inline-review.json" >/dev/null; then
               cp "$work/inline.json" "$work/anchored.json"
             else
@@ -770,7 +1065,8 @@ jobs:
               # verdict; the rest are given in full in the summary.
               echo "::warning::GitHub refused the inline review as a batch; posting each comment alone"
               for k in $(jq -r '.[0:50][]' "$work/inline.json"); do
-                jq --arg head "$HEAD_SHA" --argjson k "$k" '.findings[$k] | {commit_id: $head, path, line, side: "RIGHT", body: ("**[" + .severity + "] " + .title + "**\n\n" + .body)}' "$work/review.json" > "$work/one.json"
+                jq --arg head "$HEAD_SHA" --argjson k "$k" 'def M(s): "\u0001" + s + "\u0002"; .findings[$k] | {commit_id: $head, path, line, side: "RIGHT", body: (M("**[" + .severity + "] ") + .title + M("**\n\n") + .body)}' "$work/review.json" > "$work/one.json"
+                checked "$work/one.json"
                 if gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/comments" --input "$work/one.json" >/dev/null; then
                   jq --argjson k "$k" '. + [$k]' "$work/anchored.json" > "$work/anchored.next" && mv "$work/anchored.next" "$work/anchored.json"
                 fi
@@ -783,36 +1079,52 @@ jobs:
           # Nothing is dropped, and the verdict is always the last comment.
           jq --arg title "$title" --arg run "$RUN_URL" --arg base "$BASE_SHA" --slurpfile anchored "$work/anchored.json" '
             def cap: 60000;
+            def M(s): "\u0001" + s + "\u0002";
+            # Marks come in pairs and the text from Claude holds none, so the shown
+            # length is the length less two per pair (a split, not a regex,
+            # which jq runs in time that grows with the square of its matches).
+            def shown: length - 2 * ((split("\u0001") | length) - 1);
             (.findings | length) as $n
             | ([.findings[] | select(.severity != "nit")] | length) as $b
             | [.findings | to_entries[] | {
-                line: "\(.key + 1). [\(.value.severity)] [\(.value.category)] `\(.value.dpath)\(if .value.line > 0 then ":\(.value.line)" else "" end)` \(.value.title)",
+                line: (M("\(.key + 1). [\(.value.severity)] [\(.value.category)] `") + .value.dpath + M("\(if .value.line > 0 then ":\(.value.line)" else "" end)` ") + .value.title),
                 inline: ((.key as $k | $anchored[0] | index($k)) != null),
                 body: .value.body}] as $items
-            | ($title + ": " + .verdict + "\n\n" + .summary + "\n\n"
-                + (if $n == 0 then "No findings.\n\n" else "Findings (" + ($b | tostring) + " P0 to P4, " + (($n - $b) | tostring) + " nit):\n\n" end)) as $top
-            | ("Coverage: " + .coverage + "\n\nReviewed against base commit " + $base + ". Run log: " + $run) as $tail
-            | [$items[] | .line + (if .inline then " (inline)" else "\n\n" + .body end)] as $full
-            | if ($top + ($full | join("\n\n")) + "\n\n" + $tail | length) <= cap then
-                {parts: [], summary: ($top + ($full | join("\n\n")) + (if $n > 0 then "\n\n" else "" end) + $tail)}
+            | (M($title + ": " + .verdict + "\n\n") + .summary + M("\n\n"
+                + (if $n == 0 then "No findings.\n\n" else "Findings (" + ($b | tostring) + " P0 to P4, " + (($n - $b) | tostring) + " nit):\n\n" end))) as $top
+            | (M("Coverage: ") + .coverage + M("\n\nReviewed against base commit " + $base + ". Run log: " + $run)) as $tail
+            | [$items[] | .line + (if .inline then M(" (inline)") else M("\n\n") + .body end)] as $full
+            | if ($top + ($full | join(M("\n\n"))) + M("\n\n") + $tail | shown) <= cap then
+                {parts: [], summary: ($top + ($full | join(M("\n\n"))) + (if $n > 0 then M("\n\n") else "" end) + $tail)}
               else
-                ([$items[] | select(.inline | not) | .line + "\n\n" + .body]
-                  | reduce .[] as $t ([]; if length > 0 and ((.[-1] | length) + ($t | length) + 2) <= cap then .[-1] += "\n\n" + $t else . + [$t] end)) as $chunks
+                # Sizes are measured once per item and summed as numbers;
+                # each comment is joined once, so the layout stays linear.
+                ([$items[] | select(.inline | not) | .line + M("\n\n") + .body] as $texts
+                  | ($texts | map(shown)) as $sizes
+                  | reduce range(0; $texts | length) as $i ({groups: [], n: 0};
+                      if (.groups | length) > 0 and (.n + $sizes[$i] + 2) <= cap then .groups[-1] += [$i] | .n += $sizes[$i] + 2
+                      else .groups += [[$i]] | .n = $sizes[$i] end)
+                  | [.groups[] | [$texts[.[]]] | join(M("\n\n"))]) as $chunks
                 | ($chunks | length) as $m
-                | ([$items[] | .line + (if .inline then " (inline)" else " (in full in a findings comment above)" end)]
-                    | reduce .[] as $l ({text: "", left: 0}; if .left == 0 and ((.text | length) + ($l | length) + 2) <= 50000 then .text += $l + "\n\n" else .left += 1 end)) as $list
-                | {parts: [$chunks | to_entries[] | $title + ": findings in full, part \(.key + 1) of \($m)\n\n" + .value],
+                | ([$items[] | .line + (if .inline then M(" (inline)") else M(" (in full in a findings comment above)") end)] as $lines
+                    | ($lines | map(shown)) as $sizes
+                    | (reduce range(0; $lines | length) as $i ({k: 0, n: 0, left: 0};
+                        if .left == 0 and (.n + $sizes[$i] + 2) <= 50000 then .k += 1 | .n += $sizes[$i] + 2 else .left += 1 end)) as $fit
+                    | {text: ($lines[0:$fit.k] | map(. + M("\n\n")) | join("")), left: $fit.left}) as $list
+                | {parts: [$chunks | to_entries[] | M($title + ": findings in full, part \(.key + 1) of \($m)\n\n") + .value],
                    summary: ($top + $list.text
-                     + (if $list.left > 0 then "...and \($list.left) more findings, each in full inline or in a findings comment above.\n\n" else "" end)
+                     + (if $list.left > 0 then M("...and \($list.left) more findings, each in full inline or in a findings comment above.\n\n") else "" end)
                      + $tail)}
               end
           ' "$work/review.json" > "$work/post.json"
           parts=$(jq '.parts | length' "$work/post.json")
           for ((i = 0; i < parts; i++)); do
             jq --argjson i "$i" '{body: .parts[$i]}' "$work/post.json" > "$work/part.json"
+            checked "$work/part.json"
             gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --input "$work/part.json" >/dev/null
           done
           jq '{body: .summary}' "$work/post.json" > "$work/summary.json"
+          checked "$work/summary.json"
           if ! fresh; then
             echo "::error::Not a verdict: PR #$PR moved while the findings were posting and is now $state at $now into $now_ref at $now_base. The verdict is not posted. To review it as it is now: gh workflow run claude-review.yml -f pr=$PR"
             exit 1

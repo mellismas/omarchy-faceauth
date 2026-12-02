@@ -4,7 +4,7 @@ Run from the repository root with a Python that has PyYAML:
     python3 -m unittest discover -s .github/claude-review-check -v
 CLAUDE_REVIEW_WORKFLOW names another copy of the workflow to test instead (a red run against an older one).
 The step tests run the workflow's own `run:` scripts under bash with a stand-in gh that contacts nothing;
-they need bash and jq.
+they need a POSIX system with bash and jq, as on the workflow's ubuntu-latest runner, and skip elsewhere.
 """
 
 from __future__ import annotations
@@ -36,6 +36,12 @@ HEAD = "1" * 40
 BASE = "2" * 40
 SHA = "acfe7992852970efb4fee683d63d628e3e52df67"
 CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+# The workflow's steps run on ubuntu-latest, so the tests that run them need a POSIX system as well as bash and jq.
+# Git Bash and a WinGet jq pass a bash-and-jq check on Windows, but the steps' environment and paths are POSIX, so
+# there every step test failed; off POSIX the two step classes are skipped, with this reason, rather than run. Tests
+# that only read the workflow file live in BoundaryTest, which runs everywhere.
+STEPS_RUN = os.name == "posix" and bool(shutil.which("bash")) and bool(shutil.which("jq"))
+STEPS_SKIP = "the workflow's steps run on ubuntu-latest: needs a POSIX system with bash and jq"
 
 STUB_GH = r"""#!/usr/bin/env bash
 # Stand-in for gh: answers the fetch and post steps' reads from files in $STUB, saves what the post step
@@ -185,7 +191,160 @@ MUTATIONS: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
 }
 
 
+# The paths the review job denies to every read tool: the checkout's .git (the pinned action writes the job's GitHub
+# token into .git/config), the process and device trees, and Claude's and the CLI's configuration.
+PROTECTED = ("//proc", "//proc/**", "//sys", "//sys/**", "//dev", "//dev/**", "./.git", "./.git/**", "~/.claude.json", "~/.claude", "~/.claude/**", "~/.config", "~/.config/**", "~/.ssh", "~/.ssh/**")
+READS = ("Read", "Grep", "Glob")
+
+
+def _deny_gap(messages: list[str], tool: str, path: str) -> bool:
+    return any(f"leaves {tool} allowed on {path}" in m for m in messages)
+
+
+# Per-repo review configs (.github/claude-review-config.json). Every value is made up; CONFIG_SENTINEL marks the
+# values a message must never quote.
+CONFIG = Path(".github") / "claude-review-config.json"
+CONFIG_SENTINEL = "zz-config-sentinel-59"
+
+
+def _cfg(entries: Any, **top: Any) -> bytes:
+    return json.dumps({"version": 1, "excluded": entries, **top}).encode("utf-8")
+
+
+def _entry(path: Any, why: Any = "licensed") -> dict[str, Any]:
+    return {"path": path, "why": why}
+
+
+S59 = CONFIG_SENTINEL
+CONFIG_OK = _cfg([_entry("docs/licensed-data/"), _entry("catalog/metrics.json", "generated")])
+# label -> (file bytes, a phrase check_boundary.py --config must print). Each is refused, by the check and the workflow.
+CONFIGS_REFUSED: dict[str, tuple[bytes, str]] = {
+    "a wildcard": (_cfg([_entry(f"{S59}/*.json")]), "plain relative path"),
+    "a question-mark wildcard": (_cfg([_entry(f"{S59}/data?")]), "plain relative path"),
+    "a .. part": (_cfg([_entry(f"docs/../{S59}")]), ". or .. part"),
+    "a . part": (_cfg([_entry(f"./{S59}")]), ". or .. part"),
+    "a leading /": (_cfg([_entry(f"/{S59}/x")]), "plain relative path"),
+    "a backslash": (_cfg([_entry(f"docs\\{S59}")]), "plain relative path"),
+    "a doubled slash": (_cfg([_entry(f"docs//{S59}")]), "plain relative path"),
+    "an empty path": (_cfg([_entry("")]), "plain relative path"),
+    "a space": (_cfg([_entry(f"docs/{S59} x")]), "plain relative path"),
+    "a control character": (_cfg([_entry(f"docs/{S59}\u0007")]), "plain relative path"),
+    "a line break": (_cfg([_entry(f"docs/{S59}\n../x")]), "plain relative path"),
+    "a format character": (_cfg([_entry(f"docs/​{S59}")]), "plain relative path"),
+    "an escaped lone surrogate": (b'{"version": 1, "excluded": [{"path": "' + S59.encode() + b'\\ud800", "why": "licensed"}]}', "plain relative path"),
+    "a .git part": (_cfg([_entry(f"{S59}/.git/config")]), ".git part"),
+    "a .git part in another case": (_cfg([_entry(f"{S59}/.GIT/")]), ".git part"),
+    "the .github folder": (_cfg([_entry(".github/")]), ".github"),
+    "a .github/ prefix": (_cfg([_entry(f".github/{S59}")]), ".github"),
+    "a .github/ prefix in another case": (_cfg([_entry(f".GitHub/{S59}")]), ".github"),
+    "a duplicate path": (_cfg([_entry(f"docs/{S59}"), _entry(f"docs/{S59}", "capture")]), "repeats"),
+    "a duplicate path, once as a folder": (_cfg([_entry(f"docs/{S59}"), _entry(f"docs/{S59}/")]), "repeats"),
+    "a duplicate key": (b'{"version": 1, "version": 1, "excluded": []}', "same key twice"),
+    "a duplicate key in an entry": (b'{"version": 1, "excluded": [{"path": "a", "path": "b", "why": "licensed"}]}', "same key twice"),
+    "an unknown top-level key": (_cfg([], **{S59: 1}), "exactly version and excluded"),
+    "an unknown entry key": (_cfg([{**_entry("docs/x"), S59: 1}]), "exactly path and why"),
+    "an entry missing why": (_cfg([{"path": "docs/x"}]), "exactly path and why"),
+    "no excluded list": (json.dumps({"version": 1}).encode(), "exactly version and excluded"),
+    "a list at the top": (b"[]", "exactly version and excluded"),
+    "version as text": (json.dumps({"version": "1", "excluded": []}).encode(), "version must be the number 1"),
+    "version 2": (json.dumps({"version": 2, "excluded": []}).encode(), "version must be the number 1"),
+    "version true": (json.dumps({"version": True, "excluded": []}).encode(), "version must be the number 1"),
+    "version 1.0": (b'{"version": 1.0, "excluded": []}', "version must be the number 1"),
+    "version 1e0": (b'{"version": 1e0, "excluded": []}', "version must be the number 1"),
+    "version +1": (b'{"version": +1, "excluded": []}', "not valid JSON"),
+    "version 01": (b'{"version": 01, "excluded": []}', "not valid JSON"),
+    "version 1.": (b'{"version": 1., "excluded": []}', "not valid JSON"),
+    "version NaN": (b'{"version": NaN, "excluded": []}', "not valid JSON"),
+    "excluded as an object": (_cfg({}), "excluded must be a list"),
+    "an entry that is not an object": (_cfg([S59]), "exactly path and why"),
+    "a path that is a number": (_cfg([_entry(731759)]), "plain relative path"),
+    "an unknown why": (_cfg([_entry("docs/x", S59)]), "why must be"),
+    "why as a number": (_cfg([_entry("docs/x", 1)]), "why must be"),
+    "65 entries": (_cfg([_entry(f"docs/{S59}-{i}") for i in range(65)]), "at most 64"),
+    "a byte-order mark": (b"\xef\xbb\xbf" + CONFIG_OK, "byte-order mark"),
+    "invalid UTF-8": (b'{"version": 1, "excluded": [{"path": "docs/' + S59.encode() + b'\xff", "why": "licensed"}]}', "not valid UTF-8"),
+    "an empty file": (b"", "empty"),
+    "only whitespace": (b" \n\t\n", "empty"),
+    "not JSON": (b'{"version": 1, "excluded": [' + S59.encode(), "not valid JSON"),
+    "two documents": (CONFIG_OK + b"\n" + CONFIG_OK, "not valid JSON"),
+    "over 64 KiB": (_cfg([_entry("docs/x")], pad=S59 * 4000), "larger than 64 KiB"),
+}
+
+
 class BoundaryTest(unittest.TestCase):
+    def test_the_deny_list_keeps_every_read_tool_off_each_protected_path(self) -> None:
+        # Grep and Glob read files as Read does, and Claude Code applies a Read deny to them only best-effort, so
+        # each read tool is denied on each path. Dropping any one rule is refused by name, not only by the fingerprint.
+        args = _claude(_workflow())["with"]["claude_args"]
+        for tool in READS:
+            for path in PROTECTED:
+                rule = f'"{tool}({path})"'
+                with self.subTest(rule):
+                    # A Boolean check: assertIn would print the whole claude_args string on a failure.
+                    self.assertTrue(rule in args, "the workflow's --disallowedTools leaves this rule out")
+                    wf = copy.deepcopy(_workflow())
+                    _args(wf, rule, "")
+                    code, messages = self._check_wf(wf)
+                    self.assertEqual(code, 1, messages)
+                    self.assertTrue(_deny_gap(messages, tool, path), messages)
+
+    def test_a_deny_rule_counts_for_what_it_means_not_how_it_is_spelled(self) -> None:
+        # A rule that looks like the deny but means something else in Claude Code's rule syntax must not count; a
+        # rule that means at least as much must. Each case replaces Grep's .git rule.
+        rule = '"Grep(./.git/**)"'
+        refused = {
+            "tool name in another case": '"grep(./.git/**)"',
+            "a single slash, which is relative to the settings file": '"Grep(/.git/**)"',
+            "one level only": '"Grep(./.git/*)"',
+            "path in another case": '"Grep(./.GIT/**)"',
+            "a dot-dot detour": '"Grep(./x/../.git/**)"',
+            "a dot part": '"Grep(././.git/**)"',
+            "a doubled slash": '"Grep(./.git//**)"',
+            "the folder but not what is in it": '"Grep(./.git)"',
+            "a wildcard in the folder name": '"Grep(./.gi?/**)"',
+            "a prefix of the folder name": '"Grep(./.gi**)"',
+            "two rules in one word": '"Grep(./.git/**),Glob(./x/**)"',
+            "a space inside the rule": '"Grep( ./.git/** )"',
+            "the home folder's .git": '"Grep(~/.git/**)"',
+            "the home folder as a whole": '"Grep(~/**)"',
+            "another user's home": '"Grep(~runner/.git/**)"',
+            "a sibling folder": '"Grep(./.github/**)"',
+            "Read in Grep's place": '"Read(./.git/**)"',
+            "a path that names the runner's checkout": '"Grep(//home/runner/work/r/r/.git/**)"',
+        }
+        for label, spelling in refused.items():
+            with self.subTest(label):
+                wf = copy.deepcopy(_workflow())
+                _args(wf, rule, spelling)
+                code, messages = self._check_wf(wf)
+                self.assertEqual(code, 1, messages)
+                self.assertTrue(_deny_gap(messages, "Grep", "./.git/**"), messages)
+        covered = {
+            "the tool denied outright": lambda w: _args(w, rule, '"Grep"'),
+            "the path without ./": lambda w: _args(w, rule, '"Grep(.git/**)"'),
+            "the working directory as a whole": lambda w: _args(w, rule, '"Grep(./**)"'),
+            "the whole disk": lambda w: _args(w, rule, '"Grep(//**)"'),
+            "the alias flag": lambda w: (_args(w, rule, ""), _args(w, "--strict-mcp-config", '--strict-mcp-config\n--disallowed-tools "Grep(./.git/**)"')),
+        }
+        for label, mutate in covered.items():
+            with self.subTest(label):
+                wf = copy.deepcopy(_workflow())
+                mutate(wf)
+                code, messages = self._check_wf(wf)
+                self.assertEqual(code, 1, "the fingerprint still pins the reviewed spelling")
+                self.assertFalse(_deny_gap(messages, "Grep", "./.git/**"), messages)
+                self.assertTrue(any("workflow as a whole" in m for m in messages), messages)
+
+    def test_a_missing_deny_list_names_every_gap(self) -> None:
+        wf = copy.deepcopy(_workflow())
+        c = _claude(wf)["with"]
+        c["claude_args"] = "\n".join(line for line in c["claude_args"].splitlines() if not line.startswith("--disallowedTools"))
+        code, messages = self._check_wf(wf)
+        self.assertEqual(code, 1, messages)
+        for tool in READS:
+            for path in PROTECTED:
+                self.assertTrue(_deny_gap(messages, tool, path), f"{tool} on {path}: {messages}")
+
     def _check_text(self, text: str) -> tuple[int, list[str]]:
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "claude-review.yml"
@@ -359,8 +518,241 @@ class BoundaryTest(unittest.TestCase):
                 self.assertEqual(code, 2, messages)
                 self.assertTrue(messages and "Traceback" not in messages[0], messages)
 
+    def _workflow_text(self) -> str:
+        # CLAUDE_REVIEW_WORKFLOW can name any file, so a read or decode failure fails with fixed text. `from None`
+        # keeps the original error out of the log: chained, it would print part of the file.
+        try:
+            return WORKFLOW.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            raise self.failureException("the workflow file could not be read as UTF-8 text") from None
 
-@unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs bash and jq")
+    def _workflow_doc(self) -> Any:
+        text = self._workflow_text()
+        try:
+            return yaml.safe_load(text)
+        except Exception:  # like check_boundary.py: YAML errors quote a line, tag constructor errors the value
+            raise self.failureException("the workflow file is not valid YAML") from None
+
+    def test_claude_output_never_goes_through_step_env(self) -> None:
+        # Reads the workflow only, so it runs on every system. GitHub prints a step's env at the top of its log, so
+        # the unscreened answer must not travel in one.
+        # Failure messages are fixed text: an assertion never echoes the workflow's keys or values.
+        wf = self._workflow_doc()
+        jobs = wf.get("jobs") if isinstance(wf, dict) else None
+        review = jobs.get("review") if isinstance(jobs, dict) else None
+        steps = review.get("steps") if isinstance(review, dict) else None
+        self.assertTrue(isinstance(steps, list) and all(isinstance(step, dict) for step in steps),
+                        "the review job has no list of steps")
+        for step in steps:
+            # A present env must be a mapping, even an explicit null; only an absent key means no env.
+            self.assertTrue("env" not in step or isinstance(step["env"], dict), "a review step's env is not a mapping")
+            env = step.get("env", {})
+            # GitHub takes only scalar env values, and only text can hold the expression. Nothing is converted to
+            # text: an integer past Python's digit limit raises, and an alias chain would expand without end.
+            self.assertTrue(all(value is None or isinstance(value, (str, bool, int, float)) for value in env.values()),
+                            "a review step's env value is not a scalar")
+            self.assertTrue(all(not isinstance(value, str) or "steps.claude.outputs.structured_output" not in value
+                                for value in env.values()),
+                            "a review step's env carries Claude's answer")
+        check = [step for step in steps if step.get("id") == "check"]
+        self.assertTrue(len(check) == 1, "the review job has no single check step")
+        self.assertTrue("RESULT" not in (check[0].get("env") or {}), "the check step's env carries RESULT")
+
+    def test_the_env_check_ends_cleanly_on_any_env_value(self) -> None:
+        # The env check reads the workflow CLAUDE_REVIEW_WORKFLOW names, so each planted workflow runs it in a child
+        # process, with a time limit (and on Linux a memory limit; macOS refuses one), so a check that would hang or
+        # crash fails here instead of stalling the suite. A scalar the check can't turn into text (a hex integer over
+        # Python's 4,300-digit limit) passes; a value that isn't a scalar (an alias chain, a list, a mapping) fails with
+        # fixed text. Neither prints a traceback. The chain is six levels (about 5 MB if expanded): enough to show the
+        # check refuses it, and small enough that a regression that expands it can't exhaust a host with no memory limit.
+        chain = "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n" + "".join(
+            f"a{i}: &a{i} [" + ", ".join([f"*a{i - 1}"] * 10) + "]\n" for i in range(1, 6))
+        step = "jobs:\n  review:\n    steps:\n      - id: check\n        env: {V: %s}\n"
+        cases = {
+            "a hex integer over 4,300 digits": (step % ("0x" + "f" * 5000), 0, None),
+            "an alias chain": (chain + step % "*a5", 1, "a review step's env value is not a scalar"),
+            "a list": (step % "[a, b]", 1, "a review step's env value is not a scalar"),
+            "a mapping": (step % "{a: b}", 1, "a review step's env value is not a scalar"),
+        }
+        target = f"{Path(__file__).stem}.BoundaryTest.test_claude_output_never_goes_through_step_env"
+        limit = None
+        if sys.platform.startswith("linux"):
+            import resource
+
+            def limit() -> None:
+                resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+        for label, (text, code, message) in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                planted = Path(tmp) / "w.yml"
+                planted.write_text(text, encoding="utf-8")
+                try:
+                    run = subprocess.run([sys.executable, "-B", "-m", "unittest", target], cwd=HERE,  # nosec B603 - fixed argv
+                                         env={**os.environ, "CLAUDE_REVIEW_WORKFLOW": str(planted), "PYTHONIOENCODING": "utf-8"},
+                                         preexec_fn=limit, capture_output=True, text=True, encoding="utf-8", timeout=20)
+                except subprocess.TimeoutExpired:
+                    self.fail("the env check did not finish within 20 seconds")
+                out = run.stdout + run.stderr
+                self.assertEqual(run.returncode, code, "the env check ended with an unexpected result")
+                # unittest heads a crash "ERROR:" and a failed assertion "FAIL:".
+                self.assertTrue("ERROR: " not in out, "the env check crashed instead of failing with its own message")
+                if message:
+                    self.assertIn(message, out, "the env check failed without its fixed message")
+
+    def test_excluded_paths_never_go_through_step_env(self) -> None:
+        # GitHub prints every step's env at the top of its log, so unscreened excluded path names must pass from
+        # exclude to gate through a private temp file outside the checkout and Claude's context folder, never in env.
+        wf = self._workflow_doc()
+        steps = wf["jobs"]["review"]["steps"]
+        for step in steps:
+            env = step.get("env") or {}
+            self.assertTrue(all("steps.exclude.outputs" not in str(v) for v in env.values()),
+                            "a review step's env carries exclude's raw step output")
+        exclude = next(step for step in steps if step.get("id") == "exclude")
+        gate = next(step for step in steps if step.get("id") == "gate")
+        self.assertTrue("PATHS" not in (gate.get("env") or {}), "the gate step's env carries PATHS")
+        expected = "${{ runner.temp }}/claude-review-excluded.json"
+        self.assertEqual((exclude.get("env") or {}).get("PATHS_FILE"), expected, "exclude does not write PATHS_FILE")
+        self.assertEqual((gate.get("env") or {}).get("PATHS_FILE"), expected, "gate does not read PATHS_FILE")
+
+    def test_both_jobs_remove_the_same_hidden_characters(self) -> None:
+        # Reads the workflow only, so it runs on every system.
+        text = self._workflow_text()
+        defs = [line.strip() for line in text.splitlines() if line.strip().startswith("def unseen:")]
+        # Fixed messages: a mismatch must not print the two definitions.
+        self.assertTrue(len(defs) == 3, "the check step, the post step's publisher, and its screen must each define unseen once")
+        self.assertTrue(len(set(defs)) == 1, "the screens and the publisher must remove the same characters")
+
+    def _check_config(self, data: bytes | None) -> tuple[int, str]:
+        """Run check_boundary.py --config in-process on a planted config (None: no file); return its exit code and output."""
+        import check_boundary
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "claude-review-config.json"
+            if data is not None:
+                p.write_bytes(data)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = check_boundary.main(["check_boundary.py", "--config", str(p)])
+        return code, out.getvalue() + err.getvalue()
+
+    def test_a_valid_review_config_passes(self) -> None:
+        for label, data in {"a file and a folder": CONFIG_OK, "no exclusions": _cfg([]),
+                            "64 entries": _cfg([_entry(f"docs/x-{i}") for i in range(64)])}.items():
+            with self.subTest(label):
+                code, out = self._check_config(data)
+                self.assertEqual(code, 0, "a valid review config was refused")
+                self.assertIn("OK: ", out)
+
+    def test_each_invalid_review_config_is_refused_with_fixed_text(self) -> None:
+        # Each message names the rule broken and the entry's number, never a value from the file: the config is
+        # main's text, but a message goes to a log. Fixed failure messages only, as in the #50 tests.
+        for label, (data, phrase) in CONFIGS_REFUSED.items():
+            with self.subTest(label):
+                code, out = self._check_config(data)
+                self.assertEqual(code, 1, f"{label}: not refused as an invalid config")
+                self.assertIn(phrase, out, f"{label}: the message doesn't name the rule broken")
+                self.assertNotIn(CONFIG_SENTINEL, out.lower(), f"{label}: a message quotes the file")
+                self.assertNotIn("Traceback", out, f"{label}: a traceback")
+                for line in out.splitlines():
+                    self.assertTrue(line.startswith(("CONFIG: ", "ERROR: ")), f"{label}: an output line has no fixed prefix")
+
+    def test_a_missing_review_config_is_a_clear_error(self) -> None:
+        code, out = self._check_config(None)
+        self.assertEqual(code, 2, "a missing config file did not exit 2")
+        self.assertIn("can't be read", out)
+        self.assertNotIn("Traceback", out)
+
+    def test_a_non_plain_review_config_and_bare_config_flag_are_refused(self) -> None:
+        import check_boundary
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # A bare --config flag prints usage instead of trying to read a workflow named "--config".
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = check_boundary.main(["check_boundary.py", "--config"])
+            self.assertEqual(code, 2, "bare --config did not exit 2")
+            self.assertIn("usage:", out.getvalue() + err.getvalue())
+
+            # A directory is not a plain file (exit 1, not an unreadable error).
+            folder = root / "dir.json"
+            folder.mkdir()
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = check_boundary.main(["check_boundary.py", "--config", str(folder)])
+            self.assertEqual(code, 1, "a directory config did not exit 1")
+            self.assertIn("not a plain file", out.getvalue() + err.getvalue())
+
+            # A symlink is refused, not followed, matching the workflow's exclude step.
+            target = root / "target.json"
+            target.write_bytes(CONFIG_OK)
+            link = root / "link.json"
+            try:
+                link.symlink_to(target)
+            except OSError:
+                return  # Windows without symlink privilege
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = check_boundary.main(["check_boundary.py", "--config", str(link)])
+            self.assertEqual(code, 1, "a symlink config was not refused")
+            self.assertIn("symlink", out.getvalue() + err.getvalue())
+
+    def test_this_repos_review_config_passes_when_it_has_one(self) -> None:
+        # A repo that copies this design runs the same check on its own config, so a bad one goes red before main.
+        config = ROOT / CONFIG
+        if not (config.exists() or config.is_symlink()):
+            return  # no config: the review runs with no exclusions, as before #59
+        import check_boundary
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = check_boundary.main(["check_boundary.py", "--config", str(config)])
+        self.assertEqual(code, 0, "this repo's review config is not valid; run check_boundary.py --config on it")
+
+    def test_the_exclusion_steps_come_before_the_session(self) -> None:
+        # The excluded paths must leave the checkout, and a change that touches one must stop the job, before the
+        # change is fetched or the session starts; a step that could run after a stop at the gate is refused too.
+        steps = _workflow()["jobs"]["review"]["steps"]
+        ids = [s.get("id") for s in steps]
+        self.assertTrue(ids.count("exclude") == 1 and ids.count("gate") == 1, "the review job has no single exclude and gate step")
+
+        def index(w: dict[str, Any], key: str) -> int:
+            return next(i for i, s in enumerate(w["jobs"]["review"]["steps"]) if key in (s.get("id"), s.get("name")))
+
+        def move(w: dict[str, Any], key: str, before: str) -> None:
+            st = w["jobs"]["review"]["steps"]
+            step = st.pop(index(w, key))
+            st.insert(index(w, before), step)
+
+        cases: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
+            "no exclude step": (lambda w: w["jobs"]["review"]["steps"].pop(index(w, "exclude")), "no single run step with id exclude"),
+            "no gate step": (lambda w: w["jobs"]["review"]["steps"].pop(index(w, "gate")), "no single run step with id gate"),
+            "two gate steps": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), copy.deepcopy(w["jobs"]["review"]["steps"][index(w, "gate")])), "no single run step with id gate"),
+            "two gate steps, other case": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), {"id": "GATE", "run": "true"}), "no single run step with id gate"),
+            "the exclude step before the checkout": (lambda w: move(w, "exclude", "Refuse debug logging"), "a checkout comes after the exclude step"),
+            "a second checkout after the exclude step": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), copy.deepcopy(_checkout(w))), "a checkout comes after the exclude step"),
+            "the gate before the exclude step": (lambda w: move(w, "gate", "exclude"), "the gate step comes before the exclude step"),
+            "the fetch before the gate": (lambda w: move(w, "Fetch the change", "gate"), "before the gate step"),
+            "the Claude step before the gate": (lambda w: move(w, "claude", "gate"), "before the gate step"),
+            "the fetch after the Claude step": (lambda w: move(w, "claude", "Fetch the change"), "fetched after the Claude step"),
+            "the gate may fail and go on": (lambda w: w["jobs"]["review"]["steps"][index(w, "gate")].__setitem__("continue-on-error", True), "sets if or continue-on-error"),
+            "the exclude step may fail and go on": (lambda w: w["jobs"]["review"]["steps"][index(w, "exclude")].__setitem__("continue-on-error", True), "sets if or continue-on-error"),
+            "a step between exclude and gate sets continue-on-error": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), {"run": "true", "continue-on-error": True}), "sets if or continue-on-error"),
+            "a step between exclude and gate sets if": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), {"run": "true", "if": "${{ always() }}"}), "sets if or continue-on-error"),
+            "the fetch runs after a stop": (lambda w: w["jobs"]["review"]["steps"][index(w, "Fetch the change")].__setitem__("if", "${{ always() }}"), "does not guard against steps.gate.outputs.excluded"),
+            "the prompt runs after a stop": (lambda w: w["jobs"]["review"]["steps"][index(w, "prompt")].__setitem__("if", "${{ !cancelled() }}"), "does not guard against steps.gate.outputs.excluded"),
+            "the fetch drops its gate guard": (lambda w: w["jobs"]["review"]["steps"][index(w, "Fetch the change")].pop("if", None), "does not guard against steps.gate.outputs.excluded"),
+            "the Claude step drops its gate guard": (lambda w: w["jobs"]["review"]["steps"][index(w, "claude")].pop("if", None), "does not guard against steps.gate.outputs.excluded"),
+            "the check step drops its gate guard": (lambda w: w["jobs"]["review"]["steps"][index(w, "check")].pop("if", None), "does not guard against steps.gate.outputs.excluded"),
+            "the check step may fail and go on": (lambda w: w["jobs"]["review"]["steps"][index(w, "check")].__setitem__("continue-on-error", True), "sets continue-on-error after the gate step"),
+        }
+        for label, (mutate, phrase) in cases.items():
+            with self.subTest(label):
+                wf = copy.deepcopy(_workflow())
+                mutate(wf)
+                code, messages = self._check_wf(wf)
+                self.assertEqual(code, 1, f"{label}: not refused")
+                self.assertTrue(any(phrase in m for m in messages), f"{label}: no message names the rule broken")
+
+
+@unittest.skipUnless(STEPS_RUN, STEPS_SKIP)
 class CoverageTest(unittest.TestCase):
     """The fetch step records a coverage gap, and the check step won't let an APPROVE through it."""
 
@@ -390,17 +782,17 @@ class CoverageTest(unittest.TestCase):
         env.update(extra)
         return env
 
-    def _run(self, script: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    def _run(self, script: str, env: dict[str, str], timeout: int = 300, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
         path = self.tmp / "step.sh"
         path.write_text(script, encoding="utf-8")
         (self.tmp / "github_output").write_text("", encoding="utf-8")
         return subprocess.run(  # nosec B603 - fixed argv
-            ["bash", "--noprofile", "--norc", "-e", str(path)], env=env, cwd=self.tmp,
-            capture_output=True, text=True, timeout=300, check=False)
+            ["bash", "--noprofile", "--norc", "-e", str(path)], env=env, cwd=cwd or self.tmp,
+            capture_output=True, text=True, timeout=timeout, check=False)
 
     def _fetch(self, changed_files: Any, listed: int, head: str = HEAD, extra: list[dict[str, Any]] | None = None,
                diff_omits: int = 0, diff_edit: Callable[[str], str] | None = None, trees: str = "whole",
-               diff_bytes: Callable[[bytes], bytes] | None = None) -> None:
+               diff_bytes: Callable[[bytes], bytes] | None = None, run_step: bool = True) -> None:
         # Removed files carry no diff text here, as a removed binary would; a removed file needs none.
         files = [{"filename": "src/a.txt", "status": "modified", "sha": "a" * 40, "additions": 1, "deletions": 0, "changes": 1, "patch": "@@ -1 +1 @@\n-y\n+x"}]
         files += [{"filename": f"gone/{i}.txt", "status": "removed", "sha": None, "additions": 0, "deletions": 1, "changes": 1}
@@ -432,6 +824,8 @@ class CoverageTest(unittest.TestCase):
         pr = {"number": 7, "title": "t", "body": "b", "user": {"login": "someone"}, "draft": False,
               "changed_files": changed_files, "state": "open", "base": {"ref": "main", "sha": BASE}, "head": {"ref": "f", "sha": head}}
         (self.stub / "pr.json").write_text(json.dumps(pr), encoding="utf-8")
+        if not run_step:
+            return
         run = self._run(_step(self.wf, "review", "Fetch the change"),
                         self._env(GH_TOKEN="dummy", PR="7", HEAD_SHA=HEAD, BASE_SHA=BASE))
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -683,7 +1077,8 @@ class CoverageTest(unittest.TestCase):
 
     def test_crlf_endings_and_a_leading_bom_still_count_as_read(self) -> None:
         # The Read tool shows no carriage return and drops a file's leading byte-order mark, so a copy returned
-        # that way is whole. A stray Latin-1 byte before a line break must not merge two lines.
+        # that way is whole. A stray Latin-1 byte before a line break must not merge two lines: the review still
+        # finishes, though as a BLOCK, since the byte itself was never in view.
         cases = {"CRLF endings": b"first\r\nshort\r\n", "a leading BOM": "\ufefffirst\nshort\n".encode("utf-8"),
                  "a Latin-1 byte ending a line": b"first\xe9\nshort\n"}
         ctx = str(self.ctx)
@@ -698,6 +1093,35 @@ class CoverageTest(unittest.TestCase):
                         {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "w1", "content": f"     1\t{first}\n     2\tshort"}]}}]
                 run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(self._transcript(approve, copies=["src/a.txt"], extra=read)), CLAUDE_TOKEN="dummy-claude-token"))
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                posted = json.loads((self.tmp / "github_output").read_text(encoding="utf-8").splitlines()[1])
+                self.assertEqual(posted["verdict"], "BLOCK" if b"\xe9" in raw else "APPROVE", posted["coverage"])
+
+    def test_bytes_that_arent_utf8_are_a_coverage_gap(self) -> None:
+        # The Read tool shows such bytes as replacement characters, as the check step's decoding does, so a full
+        # Read matches while the real bytes were never in view: in a copy, or in pr.diff (a removed file's line
+        # has no copy at all). A real replacement character is valid text and no gap.
+        why = "The change has bytes that aren't valid UTF-8"
+        approve = {"verdict": "APPROVE", "summary": "s", "coverage": "c", "findings": []}
+        for label, kwargs, gap in (
+            ("a copy with a Latin-1 byte", {"extra": [{"filename": "src/c.txt", "status": "modified", "sha": "8" * 40, "additions": 1, "deletions": 0, "changes": 1}]}, True),
+            ("a removed file's line with a Latin-1 byte", {"diff_edit": lambda d: d.replace("+++ b/gone/0.txt\n@@ -1 +1 @@\n-x\n", "+++ b/gone/0.txt\n@@ -1 +1 @@\n-@BAD@\n"),
+                                                           "diff_bytes": lambda b: b.replace(b"@BAD@", b"caf\xe9")}, True),
+            ("a real replacement character", {"extra": [{"filename": "src/c.txt", "status": "modified", "sha": "9" * 40, "additions": 1, "deletions": 0, "changes": 1}]}, False),
+        ):
+            with self.subTest(label):
+                shutil.rmtree(self.ctx, ignore_errors=True)
+                (self.stub / "blobs" / ("8" * 40)).write_bytes(b"caf\xe9\nshort\n")
+                (self.stub / "blobs" / ("9" * 40)).write_bytes("caf�\nshort\n".encode("utf-8"))
+                self._fetch(changed_files=2, listed=2 if "diff_edit" in kwargs else 1, **kwargs)
+                self.assertEqual((self.ctx / "coverage-gap").exists(), gap, (self.ctx / "notes.txt").read_text(encoding="utf-8"))
+                run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(self._transcript(approve)), CLAUDE_TOKEN="dummy-claude-token"))
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                posted = json.loads((self.tmp / "github_output").read_text(encoding="utf-8").splitlines()[1])
+                if gap:
+                    self.assertEqual(posted["verdict"], "BLOCK")
+                    self.assertTrue(posted["coverage"].startswith("Not approved: " + why), posted["coverage"])
+                else:
+                    self.assertEqual(posted["verdict"], "APPROVE", posted["coverage"])
 
     def test_a_line_over_2000_characters_is_a_coverage_gap(self) -> None:
         # The Read tool may not return such a line whole, so no review can show it read it: the change can't be
@@ -800,6 +1224,76 @@ class CoverageTest(unittest.TestCase):
                 run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(self._transcript(approve, diff=diff)), CLAUDE_TOKEN="dummy-claude-token"))
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def test_the_read_proof_follows_the_transcripts_order(self) -> None:
+        # Only Reads before the session's result count, and a tool result counts only after its own call: a
+        # transcript that puts the result first, or a result before its call, didn't read the change first.
+        self._fetch(changed_files=1, listed=1)
+        approve = {"verdict": "APPROVE", "summary": "s", "coverage": "c", "findings": []}
+        events = json.loads(self._transcript(approve).read_text(encoding="utf-8"))
+        result = events[-1]
+        verdict = events[-2]
+        reads = events[1:-2]
+        call = next(i for i, e in enumerate(reads) if e["type"] == "assistant")
+        swapped = reads[:call] + [reads[call + 1], reads[call]] + reads[call + 2:]
+        cases = {
+            "the success result before the Reads": [events[0], result] + reads + [verdict],
+            "a tool result before its own call": [events[0]] + swapped + [verdict, result],
+        }
+        for label, case in cases.items():
+            with self.subTest(label):
+                path = self.tmp / "transcript-order.json"
+                path.write_text(json.dumps(case), encoding="utf-8")
+                run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(path), CLAUDE_TOKEN="dummy-claude-token"))
+                self.assertNotEqual(run.returncode, 0, f"{label}: accepted")
+                self.assertIn("returning all of pr.diff", run.stdout + run.stderr)
+        path = self.tmp / "transcript-order.json"
+        path.write_text(json.dumps(events), encoding="utf-8")
+        run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(path), CLAUDE_TOKEN="dummy-claude-token"))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_each_result_counts_for_one_call(self) -> None:
+        # A call and its result are matched by an id that is a nonempty string used by one call and one successful
+        # result; anything else is ambiguous and counts for nothing, so no Read borrows another call's result.
+        # Parallel calls in one message, with their results together (in any order) in the next, still count.
+        self._fetch(changed_files=1, listed=1)
+        approve = {"verdict": "APPROVE", "summary": "s", "coverage": "c", "findings": []}
+        events = json.loads(self._transcript(approve).read_text(encoding="utf-8"))
+        init, reads, tail = events[:1], events[1:-2], events[-2:]
+
+        def blank(event: dict[str, Any]) -> dict[str, Any]:
+            event = copy.deepcopy(event)
+            block = event["message"]["content"][0]
+            block["id" if "id" in block else "tool_use_id"] = ""
+            return event
+
+        cases = {
+            "a call id used by two calls": init + reads[:1] + [copy.deepcopy(reads[0])] + reads[1:] + tail,
+            "two results for one call": init + reads[:2] + [copy.deepcopy(reads[1])] + reads[2:] + tail,
+            "an empty id": init + [blank(reads[0]), blank(reads[1])] + reads[2:] + tail,
+        }
+        path = self.tmp / "transcript-ids.json"
+        for label, case in cases.items():
+            with self.subTest(label):
+                path.write_text(json.dumps(case), encoding="utf-8")
+                run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(path), CLAUDE_TOKEN="dummy-claude-token"))
+                self.assertNotEqual(run.returncode, 0, f"{label}: accepted")
+                self.assertIn("returning all of pr.diff", run.stdout + run.stderr)
+        calls = [e["message"]["content"][0] for e in reads if e["type"] == "assistant"]
+        results = [e["message"]["content"][0] for e in reads if e["type"] == "user"]
+        parallel = init + [{"type": "assistant", "message": {"content": calls}}, {"type": "user", "message": {"content": results[::-1]}}] + tail
+        path.write_text(json.dumps(parallel), encoding="utf-8")
+        run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(path), CLAUDE_TOKEN="dummy-claude-token"))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_a_changed_notebook_is_a_coverage_gap(self) -> None:
+        # The Read tool shows a notebook as cells, not as its JSON text, so no Read can return its copy line by
+        # line: it gets no copy, and the change can't be approved, with that reason, rather than every verdict
+        # being refused as unfinished.
+        (self.stub / "blobs" / ("1" * 40)).write_text('{"cells": []}\n', encoding="utf-8")
+        self._fetch(changed_files=2, listed=1, extra=[{"filename": "notes/explore.ipynb", "status": "modified", "sha": "1" * 40, "additions": 1, "deletions": 0, "changes": 1}])
+        self.assertFalse((self.ctx / "head" / "notes" / "explore.ipynb").exists())
+        self._assert_blocked("1 of the changed files were not in view")
+
     def test_a_result_missing_or_mistyping_a_field_is_refused(self) -> None:
         # The post job would publish a missing field as the text "null", so the whole schema is checked.
         self._fetch(changed_files=1, listed=1)
@@ -866,14 +1360,6 @@ class CoverageTest(unittest.TestCase):
         self._fetch(changed_files=4, listed=3, extra=[{"filename": "src/new.txt", "previous_filename": "src/old.txt", "status": "renamed", "sha": "c" * 40, "additions": 0, "deletions": 0, "changes": 0}])
         self.assertFalse((self.ctx / "coverage-gap").exists())
         self.assertEqual(self._check("APPROVE")["verdict"], "APPROVE")
-
-    def test_claude_output_never_goes_through_step_env(self) -> None:
-        # GitHub prints a step's env at the top of its log, so the unscreened answer must not travel in one.
-        for step in self.wf["jobs"]["review"]["steps"]:
-            for key, value in (step.get("env") or {}).items():
-                self.assertTrue("steps.claude.outputs.structured_output" not in str(value), f"step env {key} carries Claude's answer")
-        self.assertTrue("RESULT" not in (next(s for s in self.wf["jobs"]["review"]["steps"] if s.get("id") == "check").get("env") or {}),
-                        "the check step's env carries RESULT")
 
     def test_the_check_step_takes_the_answer_from_the_transcript_only(self) -> None:
         self._fetch(changed_files=4, listed=4)
@@ -978,6 +1464,36 @@ INVISIBLE = {
     "unassigned default-ignorable split": "ghp_AAAA\u2065" + "A" * 20 + " ghp_AAAA\ufff0" + "A" * 20,
     "the token, split by a zero-width space": TOKEN[:9] + "\u200b" + TOKEN[9:],
 }
+# Made-up tokens in the shapes GitHub documents for installation tokens (none is a real credential): the stateless
+# ghs_APPID_JWT form (GitHub changelog, 2026-04-24 and 2026-10-02), with a numeric app ID or a client ID, which
+# carries a dot, and the legacy ghs_ + 36 form. The JWT's header is base64url for {"FAKE":"TEST"}.
+FAKE_JWT = "eyJGQUtFIjoiVEVTVCJ9." + "RkFLRS1URVNULU9OTFk" * 18 + "." + "Tk9U-QV9TSUdOQVRVUkU_" * 6
+STATELESS = {
+    "stateless, numeric app ID": "ghs_1234567_" + FAKE_JWT,
+    "stateless, client ID as app ID": "ghs_Iv1.0123456789abcdef_" + FAKE_JWT,
+    "stateless, short app ID": "ghs_7_" + FAKE_JWT,
+    "stateless, in a sentence": "The log shows ghs_1234567_" + FAKE_JWT + ", which should not be there.",
+    "stateless, split by a zero-width space": "ghs_1234567_\u200b" + FAKE_JWT,
+    "stateless user token shape": "ghu_1234567_" + FAKE_JWT,
+    "legacy installation token": "ghs_FAKETESTTOKEN" + "0" * 23,
+}
+# Credentials wrapped across lines: the screen joins lines (CRLF, a lone CR, U+2028, and U+2029 count as line breaks,
+# and each line's leading and trailing space characters, NBSP and other Unicode spaces included, are removed).
+# Each break falls before the 20th character after the prefix, so no line matches on its own.
+WRAPPED = {
+    "stateless, wrapped once": "ghs_1234567_" + FAKE_JWT[:5] + "\n" + FAKE_JWT[5:],
+    "stateless, wrapped with indentation": "ghs_1234567_" + FAKE_JWT[:5] + "  \n    " + FAKE_JWT[5:],
+    "stateless, wrapped with carriage returns": "ghs_1234567_\r\n" + FAKE_JWT[:10] + "\r\n" + FAKE_JWT[10:],
+    "legacy, wrapped after the prefix": "ghs_\nFAKETESTTOKEN" + "0" * 23,
+    "stateless, wrapped with a lone carriage return": "ghs_1234567_" + FAKE_JWT[:5] + "\r" + FAKE_JWT[5:],
+    "stateless, wrapped with a blank line of spaces": "ghs_1234567_" + FAKE_JWT[:5] + "\n   \n" + FAKE_JWT[5:],
+    "stateless, wrapped with a line separator": "ghs_1234567_" + FAKE_JWT[:5] + "\u2028" + FAKE_JWT[5:],
+    "stateless, wrapped with a paragraph separator": "ghs_1234567_" + FAKE_JWT[:5] + "\u2029" + FAKE_JWT[5:],
+    "stateless, a no-break space before the break": "ghs_1234567_" + FAKE_JWT[:5] + "\u00a0\n" + FAKE_JWT[5:],
+    "stateless, an ideographic space after the break": "ghs_1234567_" + FAKE_JWT[:5] + "\n\u3000" + FAKE_JWT[5:],
+    "anthropic, wrapped": "sk-ant-FAKE\nTESTKEYONLY",
+    "personal access token, wrapped": "github_pat_FAKETEST\nTOKEN00000000000",
+}
 # Text a review legitimately writes: it must pass, and show as written.
 PLAIN = "Fine. A path C:\\x, a && b, *bold*, _it_, ~~old~~, &amp; &lt;tag&gt;, <b>x</b>, [a](b), `code`, #12, a | b."
 # An indented suggestion, as reviews write them: indentation must not make a code block.
@@ -989,7 +1505,9 @@ TRAILING_NEWLINE = "Short title\n"
 # A field that starts indented: the start of a field must not open a code block either.
 STARTS_INDENTED = "    def g(y):\n\treturn y != 0"
 INDENTED = "Fix:\n\n    def f(x):\n        return x_y['k'] -> 1\n\n1. item\n\n   continued\n\n\tTabbed line."
-CREDENTIAL = r"sk-ant-[A-Za-z0-9_-]{8,}|gh[opsur]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+# The check step's screen pattern, both copies (test_the_screen_and_the_oracle_match_the_same_shapes). After a gh?_ prefix
+# it takes _ . and -, the stateless installation token's separators (STATELESS).
+CREDENTIAL = r"sk-ant-[A-Za-z0-9_-]{8,}|gh[opsur]_[A-Za-z0-9_.-]{20,}|github_pat_[A-Za-z0-9_]{20,}"
 # A folder holding node_modules/commonmark (npm install commonmark@0.31.2); the render tests skip without it.
 COMMONMARK = Path(os.environ.get("CLAUDE_REVIEW_COMMONMARK", "") or "/nonexistent")
 # Renders a comment body with commonmark.js, the CommonMark reference renderer (GitHub's cmark-gfm follows the same
@@ -1017,7 +1535,16 @@ def _unseen(text: str) -> str:
     return "".join(c for c in UNSEEN.sub("", text) if unicodedata.category(c) != "Cf")
 
 
-@unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs bash and jq")
+def _joined(text: str) -> str:
+    """The check step's joined reading: CRLF, CR, U+2028, and U+2029 are line breaks, and each line is trimmed of
+    space characters (str.strip, which takes Unicode spaces such as NBSP)."""
+    text = _unseen(text)
+    for brk in ("\r\n", "\r", "\u2028", "\u2029"):
+        text = text.replace(brk, "\n")
+    return "".join(line.strip() for line in text.split("\n"))
+
+
+@unittest.skipUnless(STEPS_RUN, STEPS_SKIP)
 class RenderedScreenTest(unittest.TestCase):
     """What leaves the review job shows as written, and the screen withholds what would show a credential."""
 
@@ -1028,9 +1555,9 @@ class RenderedScreenTest(unittest.TestCase):
     _fetch = CoverageTest._fetch
     _transcript = CoverageTest._transcript
 
-    def _screen(self, text: str, title: str | None = None) -> subprocess.CompletedProcess[str]:
+    def _screen(self, text: str, title: str | None = None, coverage: str = "Read everything supplied.") -> subprocess.CompletedProcess[str]:
         self._fetch(changed_files=1, listed=1)
-        result = {"verdict": "APPROVE", "summary": text, "coverage": "Read everything supplied.",
+        result = {"verdict": "APPROVE", "summary": text, "coverage": coverage,
                   "findings": [{"severity": "nit", "category": "other", "title": text[:100] if title is None else title,
                                 "body": text, "path": "src/a.txt", "line": 1}]}
         return self._run(_step(self.wf, "review", "check"),
@@ -1042,7 +1569,7 @@ class RenderedScreenTest(unittest.TestCase):
         compact = (self.tmp / "github_output").read_text(encoding="utf-8").split("\n")[1]
         post = self._run(_step(self.wf, "post", "Post the review"),
                          self._env(GH_TOKEN="dummy", PR="7", HEAD_SHA=HEAD, BASE_REF="main", BASE_SHA=BASE,
-                                   REVIEW_RESULT="success", RESULT=compact, RUN_URL="https://example.invalid/run"))
+                                   REVIEW_RESULT="success", RESULT=compact, EXCLUDED="", RUN_URL="https://example.invalid/run"))
         self.assertEqual(post.returncode, 0, post.stdout + post.stderr)
         bodies = []
         for f in sorted((self.stub / "posted").glob("*.json")):
@@ -1085,11 +1612,207 @@ process.stdout.write(new cm.HtmlRenderer().render(new cm.Parser().parse(require(
                               text=True, check=True).stdout
         self.assertIn("<p>Second paragraph", html, html[:400])
 
-    def test_both_jobs_remove_the_same_hidden_characters(self) -> None:
-        text = WORKFLOW.read_text(encoding="utf-8")
-        defs = [line.strip() for line in text.splitlines() if line.strip().startswith("def unseen:")]
-        self.assertEqual(len(defs), 2, "the check and post steps each define unseen")
-        self.assertEqual(defs[0], defs[1], "the screen and the publisher must remove the same characters")
+    def test_a_stateless_installation_token_is_withheld(self) -> None:
+        # GitHub's installation tokens are now ghs_APPID_JWT, about 520 characters, with an underscore after the app ID
+        # and a JWT (base64url parts joined by dots) after that; tokens minted before keep the legacy ghs_ + 36 form.
+        for label, text in STATELESS.items():
+            with self.subTest(label):
+                self.assertRegex(_unseen(text), CREDENTIAL, "the test oracle misses this shape")
+                run = self._screen(text)
+                self.assertNotEqual(run.returncode, 0, f"{label!r} passed the screen")
+                self.assertIn("credential-shaped string", run.stdout + run.stderr)
+
+    def test_a_credential_wrapped_across_lines_is_withheld(self) -> None:
+        for label, text in WRAPPED.items():
+            with self.subTest(label):
+                self.assertRegex(_joined(text), CREDENTIAL, "the test oracle misses this shape")
+                run = self._screen(text)
+                self.assertNotEqual(run.returncode, 0, f"{label!r} passed the screen")
+                self.assertIn("credential-shaped string", run.stdout + run.stderr)
+
+    def test_a_credential_split_between_two_fields_is_withheld(self) -> None:
+        # Fields are joined with a line break before the screen, so a credential split across them is joined too.
+        head, tail = "ghs_1234567_" + FAKE_JWT[:5], FAKE_JWT[5:]
+        run = self._screen("The summary ends with " + head, coverage=tail + " and the coverage goes on.")
+        self.assertNotEqual(run.returncode, 0, "a credential split between the summary and the coverage passed the screen")
+        self.assertIn("credential-shaped string", run.stdout + run.stderr)
+
+    def _publish(self, result: dict[str, Any]) -> tuple[bool, list[str]]:
+        """Run the check step, then (if it passed) the post step, on an answer; return whether either withheld it and
+        every body posted, with the post step's escapes undone so a test reads what a reader sees."""
+        self._fetch(changed_files=1, listed=1)
+        check = self._run(_step(self.wf, "review", "check"),
+                          self._env(EXEC_FILE=str(self._transcript(result)), CLAUDE_TOKEN=TOKEN))
+        if check.returncode != 0:
+            return "credential-shaped string" in check.stdout + check.stderr, []
+        compact = (self.tmp / "github_output").read_text(encoding="utf-8").split("\n")[1]
+        shutil.rmtree(self.stub / "posted", ignore_errors=True)
+        post = self._run(_step(self.wf, "post", "Post the review"),
+                         self._env(GH_TOKEN="dummy", PR="7", HEAD_SHA=HEAD, BASE_REF="main", BASE_SHA=BASE,
+                                   REVIEW_RESULT="success", RESULT=compact, EXCLUDED="", RUN_URL="https://example.invalid/run"))
+        bodies = []
+        for f in sorted((self.stub / "posted").glob("*.json")):
+            sent = json.loads(f.read_text(encoding="utf-8"))
+            for body in [sent.get("body", "")] + [c.get("body", "") for c in sent.get("comments", [])]:
+                bodies.append(re.sub(r"\\([!-/:-@\[-`{-~])", r"\1", body))
+        return post.returncode != 0 and "withheld" in post.stdout + post.stderr, bodies
+
+    def _never_posted(self, result: dict[str, Any], tail: str, label: str) -> None:
+        withheld, bodies = self._publish(result)
+        self.assertTrue(withheld, f"{label}: the split credential was not withheld")
+        self.assertTrue(all(tail not in body for body in bodies), f"{label}: the credential's second half was posted")
+
+    def test_a_credential_split_between_fields_is_withheld_whatever_the_key_order(self) -> None:
+        # With no findings, the summary and the coverage line show one after the other; the coverage key comes first
+        # in the JSON, so the JSON order doesn't put the halves together, but the order the post job shows them does.
+        head, tail = "ghs_12", "34567_" + FAKE_JWT
+        self._never_posted({"verdict": "BLOCK", "coverage": tail + " and the coverage goes on.", "findings": [],
+                            "summary": "The summary ends with " + head}, tail, "coverage key first")
+
+    def test_a_credential_split_between_a_findings_path_and_title_is_withheld(self) -> None:
+        # The summary lists each finding as `path` title, with the path as the post job shows it: hidden characters
+        # removed, backticks and control characters made spaces, cut to 500 characters.
+        head, tail = "ghs_12", "34567_" + FAKE_JWT
+        for label, path in {"a plain path": "src/" + head, "a path cut at 500 characters": "x" * 494 + head + " " + "y" * 50,
+                            "a path that ends in a backtick": "src/" + head + "`"}.items():
+            with self.subTest(label):
+                self._never_posted({"verdict": "BLOCK", "summary": "A summary.", "coverage": "Read everything supplied.",
+                                    "findings": [{"line": 0, "title": tail, "body": "A body.", "category": "other",
+                                                  "severity": "P2", "path": path}]}, tail, label)
+
+    def test_a_credential_split_between_a_cut_title_and_its_body_is_withheld(self) -> None:
+        # The post job cuts a title to 200 characters, so what follows the cut never shows, and the body comes next.
+        head, tail = "ghs_12", "34567_" + FAKE_JWT
+        self._never_posted({"verdict": "BLOCK", "summary": "A summary.", "coverage": "Read everything supplied.",
+                            "findings": [{"line": 0, "title": "x" * 194 + head + " and more words", "body": tail,
+                                          "category": "other", "severity": "P2", "path": "src/a.txt"}]}, tail, "cut title")
+
+    def test_a_credential_split_between_the_last_shown_finding_and_the_coverage_is_withheld(self) -> None:
+        # The post job sorts findings by severity and shows the coverage line after the last one. The nit comes first
+        # in the JSON, so only the post job's sort puts it last, next to the coverage.
+        head, tail = "ghs_12", "34567_" + FAKE_JWT
+        findings = [{"severity": "nit", "category": "other", "title": "Another title", "body": "It ends " + head, "path": "src/b.txt", "line": 0},
+                    {"severity": "P2", "category": "other", "title": "A title", "body": "A body.", "path": "src/a.txt", "line": 0}]
+        for order in ("coverage last", "findings last"):
+            with self.subTest(order):
+                result: dict[str, Any] = {"verdict": "BLOCK", "summary": "A summary."}
+                if order == "coverage last":
+                    result.update(findings=findings, coverage=tail + " and the coverage goes on.")
+                else:
+                    result.update(coverage=tail + " and the coverage goes on.", findings=findings)
+                self._never_posted(result, tail, order)
+
+    def test_a_credential_split_around_an_inline_finding_is_withheld(self) -> None:
+        # A finding posted inline shows only its title in the summary, so its title sits next to what follows it: the
+        # next finding's path, or the coverage line.
+        head, tail = "ghs_12", "34567_" + FAKE_JWT
+        inline = {"severity": "P2", "category": "other", "title": "It ends " + head, "body": "A body.", "path": "src/a.txt", "line": 3}
+        cases = {
+            "the coverage line": {"verdict": "BLOCK", "coverage": tail + " goes on.", "summary": "A summary.", "findings": [inline]},
+            "the next finding's path": {"verdict": "BLOCK", "summary": "A summary.", "coverage": "Read everything supplied.",
+                                        "findings": [inline, {"severity": "P3", "category": "other", "title": "B", "body": "B.",
+                                                              "path": tail, "line": 0}]},
+        }
+        for label, result in cases.items():
+            with self.subTest(label):
+                self._never_posted(result, tail, label)
+
+    def test_a_credential_split_across_the_overflow_list_is_withheld(self) -> None:
+        # Past 60,000 characters the summary lists findings by title only, and their bodies go to numbered comments, so
+        # the last title in the list sits next to the coverage line.
+        head, tail = "ghs_12", "34567_" + FAKE_JWT
+        findings = [{"severity": "P2", "category": "other", "title": f"Title {i}", "body": "a body word " * 499, "path": "src/a.txt",
+                     "line": 0} for i in range(11)]
+        findings[-1]["title"] = "It ends " + head
+        self._never_posted({"verdict": "BLOCK", "summary": "A summary.", "findings": findings,
+                            "coverage": tail + " goes on."}, tail, "overflow")
+
+    def _post_compact(self, compact: str, timeout: int = 300) -> subprocess.CompletedProcess[str]:
+        shutil.rmtree(self.stub / "posted", ignore_errors=True)
+        return self._run(_step(self.wf, "post", "Post the review"),
+                         self._env(GH_TOKEN="dummy", PR="7", HEAD_SHA=HEAD, BASE_REF="main", BASE_SHA=BASE,
+                                   REVIEW_RESULT="success", RESULT=compact, EXCLUDED="", RUN_URL="https://example.invalid/run"), timeout=timeout)
+
+    def test_an_inline_comments_path_reaches_the_api_unchanged(self) -> None:
+        # Only bodies lose the post job's marks; a path holding the mark characters goes to the API as written.
+        self._fetch(changed_files=1, listed=1)
+        path = "src/a\u0001b\u0002c.txt"
+        compact = json.dumps({"verdict": "BLOCK", "summary": "A summary.", "coverage": "c",
+                              "findings": [{"severity": "P2", "category": "other", "title": "T", "body": "B.", "path": path, "line": 3}]})
+        post = self._post_compact(compact)
+        self.assertEqual(post.returncode, 1, "the post step didn't end with the BLOCK verdict")
+        sent = [json.loads(f.read_text(encoding="utf-8")) for f in sorted((self.stub / "posted").glob("*.json"))]
+        paths = [c.get("path") for s in sent for c in s.get("comments", [])]
+        self.assertTrue(paths == [path], "the inline comment's path was changed")
+
+    def test_a_long_overflow_layout_stays_fast(self) -> None:
+        # 900 short findings, under the output cap and past the summary's 60,000 characters: the layout overflows
+        # into findings comments and measures each item once, so it takes seconds.
+        self._fetch(changed_files=1, listed=1)
+        findings = [{"severity": "P2", "category": "other", "title": f"T{i}", "body": "b " * 15, "path": "src/a.txt", "line": 0}
+                    for i in range(900)]
+        compact = json.dumps({"verdict": "BLOCK", "summary": "A summary.", "coverage": "c", "findings": findings})
+        try:
+            post = self._post_compact(compact, timeout=60)
+        except subprocess.TimeoutExpired:
+            self.fail("laying out 900 findings took over 60 seconds")
+        self.assertEqual(post.returncode, 1, "the post step didn't end with the BLOCK verdict")
+        posted = sorted((self.stub / "posted").glob("*.json"))
+        self.assertGreater(len(posted), 1, "900 findings didn't overflow into findings comments")
+        self.assertIn(": BLOCK", json.loads(posted[-1].read_text(encoding="utf-8")).get("body", ""))
+
+    def test_the_overflow_layout_measures_each_item_once(self) -> None:
+        # The post step's layout program alone, on 2,000 findings (more than the 120,000-byte input cap lets
+        # through, which the layout doesn't depend on). Measuring each item once takes well under a second; measuring
+        # the accumulated text again for every item took minutes.
+        found = re.search(r"--slurpfile anchored \"\$work/anchored\.json\" '\n(.*?)\n\s*' \"\$work/review\.json\"",
+                          _step(self.wf, "post", "Post the review"), re.S)
+        self.assertIsNotNone(found, "the post step's layout program wasn't found")
+        review = self.tmp / "layout-review.json"
+        review.write_text(json.dumps({"verdict": "BLOCK", "summary": "s", "coverage": "c", "findings": [
+            {"severity": "P2", "category": "other", "title": f"T{i}", "body": "b " * 10, "dpath": "src/a.txt",
+             "path": "src/a.txt", "line": 0} for i in range(2000)]}), encoding="utf-8")
+        (self.tmp / "anchored.json").write_text("[]", encoding="utf-8")
+        try:
+            run = subprocess.run(  # nosec B603 B607 - fixed argv: jq on the workflow's own program
+                ["jq", "--arg", "title", "T", "--arg", "run", "R", "--arg", "base", "B", "--slurpfile", "anchored",
+                 str(self.tmp / "anchored.json"), found.group(1), str(review)],
+                capture_output=True, text=True, timeout=30, check=False)
+        except subprocess.TimeoutExpired:
+            self.fail("laying out 2,000 findings took over 30 seconds")
+        self.assertEqual(run.returncode, 0, "the layout program failed")
+        self.assertGreater(len(json.loads(run.stdout)["parts"]), 1, "2,000 findings didn't overflow into findings comments")
+
+    def test_the_post_job_withholds_a_credential_that_reaches_it(self) -> None:
+        # Screened again just before each post, whatever the review job passed.
+        self._fetch(changed_files=1, listed=1)
+        compact = json.dumps({"verdict": "BLOCK", "summary": "ghs_1234567_" + FAKE_JWT, "coverage": "c", "findings": []})
+        shutil.rmtree(self.stub / "posted", ignore_errors=True)
+        post = self._run(_step(self.wf, "post", "Post the review"),
+                         self._env(GH_TOKEN="dummy", PR="7", HEAD_SHA=HEAD, BASE_REF="main", BASE_SHA=BASE,
+                                   REVIEW_RESULT="success", RESULT=compact, EXCLUDED="", RUN_URL="https://example.invalid/run"))
+        self.assertNotEqual(post.returncode, 0, "the post job posted a credential")
+        posted = [f.read_text(encoding="utf-8") for f in sorted((self.stub / "posted").glob("*.json"))]
+        self.assertTrue(all("1234567" not in body for body in posted), "the credential reached a posted body")
+
+    def test_ordinary_text_across_lines_still_passes(self) -> None:
+        run = self._screen("Fine.\nThe gh CLI and an sk- prefix are named here,\n  across lines, with no credential.")
+        self.assertEqual(run.returncode, 0, "ordinary multi-line review text was withheld")
+
+    def test_literal_backslashes_are_not_falsely_withheld(self) -> None:
+        # clean() doubles literal backslashes so GitHub shows them; the post screen unescapes clean()'s
+        # escapes without dropping literal backslashes, so literal-backslash prose isn't falsely withheld.
+        for label, text in (("backslash escapes", HIDDEN["backslash escapes"]),
+                            ("windows path", r"C:\Users\ghs_short\very_long_folder_name_here")):
+            with self.subTest(label):
+                run = self._screen(text)
+                self.assertEqual(run.returncode, 0, f"{label!r} was withheld by check: " + run.stdout + run.stderr)
+                self._posted()
+
+    def test_the_screen_and_the_oracle_match_the_same_shapes(self) -> None:
+        # The check step screens with grep and with jq, the gate screens excluded paths before setting its output, and
+        # the post step screens again before each post; all four must use the pattern these tests prove.
+        self.assertEqual(WORKFLOW.read_text(encoding="utf-8").count(CREDENTIAL), 4, "the workflow's screen patterns differ from CREDENTIAL")
 
     def test_text_hidden_by_invisible_characters_is_withheld(self) -> None:
         for label, text in INVISIBLE.items():
@@ -1117,6 +1840,376 @@ process.stdout.write(new cm.HtmlRenderer().render(new cm.Parser().parse(require(
                 self.assertIn(" ".join(_unseen(text).split()), summary, f"{label!r} doesn't show as written")
                 if "\\" not in text:  # no escape may show: an indented line must not become a code block
                     self.assertNotIn("\\", shown[-1], f"{label!r} shows an escape")
+
+
+# Files in the fixture base checkout, with made-up text; the config below excludes the first three.
+CHECKOUT_FILES = ("docs/licensed-data/a.txt", "docs/licensed-data/sub/b.txt", "catalog/metrics.json", "catalog/other.json",
+                  "docs/licensed-data-old/c.txt", "src/a.txt", ".github/claude-review-prompt.md")
+EXCLUDED_GONE = ("docs/licensed-data", "catalog/metrics.json")
+
+
+def _change(filename: str, status: str = "modified", previous: str | None = None) -> dict[str, Any]:
+    entry = {"filename": filename, "status": status, "sha": "a" * 40, "additions": 1, "deletions": 0, "changes": 1}
+    if previous is not None:
+        entry["previous_filename"] = previous
+    return entry
+
+
+@unittest.skipUnless(STEPS_RUN, STEPS_SKIP)
+class ExclusionTest(unittest.TestCase):
+    """A repo's review config keeps its excluded paths from the session: they leave the base checkout, and a change
+    that touches one never reaches Claude."""
+
+    _env = CoverageTest._env
+    _run = CoverageTest._run
+    _fetch = CoverageTest._fetch
+    _transcript = CoverageTest._transcript
+    _check = CoverageTest._check
+
+    def setUp(self) -> None:
+        CoverageTest.setUp(self)  # type: ignore[arg-type]
+        self.repo = self.tmp / "repo"
+        self.paths_file = self.tmp / "claude-review-excluded.json"
+        for rel in CHECKOUT_FILES:
+            (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / rel).write_text("made-up text\n", encoding="utf-8")
+
+    def _config(self, data: bytes | None) -> None:
+        if data is not None:
+            (self.repo / CONFIG).write_bytes(data)
+
+    def _outputs(self) -> dict[str, str]:
+        lines = (self.tmp / "github_output").read_text(encoding="utf-8").splitlines()
+        return dict(line.split("=", 1) for line in lines if "=" in line and "<<" not in line)
+
+    def _exclude(self) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+        run = self._run(_step(self.wf, "review", "exclude"), self._env(PATHS_FILE=str(self.paths_file)), cwd=self.repo)
+        return run, self._outputs()
+
+    def _gate(self, paths: str | None = None, **extra: str) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+        if paths is not None:
+            self.paths_file.write_text(paths, encoding="utf-8")
+        env = self._env(GH_TOKEN="dummy", PR="7", HEAD_SHA=HEAD, BASE_SHA=BASE, PATHS_FILE=str(self.paths_file))
+        env.update(extra)
+        run = self._run(_step(self.wf, "review", "gate"), env)
+        return run, self._outputs()
+
+    def _job(self, config: bytes | None, changes: list[dict[str, Any]], changed_files: Any = "listed",
+             head: str = HEAD, base_in_pr: str | None = None, listed: int = 1) -> dict[str, Any]:
+        """Run the review job's steps from the exclude step through the fetch, in order, matching GitHub Actions'
+        contract: a failed job drops its job outputs, and a post-gate step runs unless its if guards on excluded."""
+        self._config(config)
+        self._fetch(changed_files=len(changes) + listed if changed_files == "listed" else changed_files,
+                    listed=listed, head=head, extra=changes, run_step=False)
+        if base_in_pr is not None:
+            pr = json.loads((self.stub / "pr.json").read_text(encoding="utf-8"))
+            pr["base"]["sha"] = base_in_pr
+            (self.stub / "pr.json").write_text(json.dumps(pr), encoding="utf-8")
+        for blob in {c["sha"] for c in changes if c.get("sha")}:
+            (self.stub / "blobs" / blob).write_text("made-up text\n", encoding="utf-8")
+        ran: dict[str, Any] = {"outputs": {}}
+        run, out = self._exclude()
+        ran["exclude"] = run
+        ran["exclude_outputs"] = out
+        if run.returncode != 0:
+            return ran
+        run, gate_out = self._gate()
+        ran["gate"] = run
+        if run.returncode != 0:
+            # GitHub Actions drops a failed job's outputs, so downstream jobs see an empty string.
+            return ran
+        ran["outputs"] = gate_out
+        fetch_step = next(s for s in self.wf["jobs"]["review"]["steps"] if s.get("name") == "Fetch the change")
+        cond = re.sub(r"\s+", " ", str(fetch_step.get("if", ""))).strip()
+        if cond == "${{ success() && steps.gate.outputs.excluded == '' }}" and gate_out.get("excluded", "") != "":
+            return ran
+        ran["fetch"] = self._run(_step(self.wf, "review", "Fetch the change"),
+                                 self._env(GH_TOKEN="dummy", PR="7", HEAD_SHA=HEAD, BASE_SHA=BASE))
+        return ran
+
+    def _post(self, excluded: str, review_result: str = "success") -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        """The post job after a review job the gate stopped: no result, the review job's result, and the gate's output."""
+        post = self._run(_step(self.wf, "post", "Post the review"),
+                         self._env(GH_TOKEN="dummy", PR="7", HEAD_SHA=HEAD, BASE_REF="main", BASE_SHA=BASE,
+                                   REVIEW_RESULT=review_result, RESULT="", EXCLUDED=excluded, RUN_URL="https://example.invalid/run"))
+        bodies = [json.loads(f.read_text(encoding="utf-8")).get("body", "") for f in sorted((self.stub / "posted").glob("*.json"))]
+        return post, bodies
+
+    def test_no_config_reviews_as_today(self) -> None:
+        ran = self._job(None, [_change("docs/licensed-data/a.txt")])
+        self.assertEqual(ran["exclude"].returncode, 0, "the exclude step failed with no config")
+        for rel in CHECKOUT_FILES:
+            self.assertTrue((self.repo / rel).exists(), "a file left the checkout with no config")
+        self.assertEqual(ran["gate"].returncode, 0, "the gate stopped a change with no config")
+        self.assertNotIn("excluded", ran["outputs"])
+        self.assertEqual(ran["fetch"].returncode, 0, "the fetch failed")
+        self.assertTrue((self.ctx / "pr.diff").exists())
+        self.assertEqual(self._check("APPROVE")["verdict"], "APPROVE")
+        # With no config the gate makes no API call at all: it passes with no gh on the PATH.
+        run, out = self._gate("[]", PATH="/usr/bin:/bin")
+        self.assertEqual(run.returncode, 0, "the gate needed gh with no exclusions")
+        self.assertNotIn("excluded", out)
+
+    def test_excluded_files_and_folders_leave_the_checkout(self) -> None:
+        self._config(CONFIG_OK)
+        run, out = self._exclude()
+        self.assertEqual(run.returncode, 0, "the exclude step failed on a valid config")
+        for rel in EXCLUDED_GONE:
+            self.assertFalse((self.repo / rel).exists() or (self.repo / rel).is_symlink(), "an excluded path is still in the checkout")
+        self.assertFalse((self.repo / CONFIG).exists() or (self.repo / CONFIG).is_symlink(), "the raw review config stayed in the checkout")
+        for rel in ("catalog/other.json", "docs/licensed-data-old/c.txt", "src/a.txt", ".github/claude-review-prompt.md"):
+            self.assertTrue((self.repo / rel).exists(), "a path the config doesn't name left the checkout")
+        self.assertNotIn("paths", out, "exclude must not write raw paths to step outputs")
+        self.assertTrue(self.paths_file.is_file(), "exclude did not write PATHS_FILE")
+        self.assertEqual(json.loads(self.paths_file.read_text(encoding="utf-8")), ["docs/licensed-data", "catalog/metrics.json"])
+
+    def test_excluded_case_variants_leave_the_checkout(self) -> None:
+        # The gate folds ASCII letter case, so checkout deletion must also remove case-variant files and folders on
+        # case-sensitive Linux filesystems, including multiple case variants side by side.
+        (self.repo / "Docs" / "LICENSED-DATA").mkdir(parents=True)
+        (self.repo / "Docs" / "LICENSED-DATA" / "extra.txt").write_text("made-up text\n", encoding="utf-8")
+        (self.repo / "METRICS.JSON").write_text("made-up text\n", encoding="utf-8")
+        cfg = _cfg([_entry("DOCS/Licensed-Data/"), _entry("CATALOG/METRICS.JSON", "generated"), _entry("metrics.json", "generated")])
+        self._config(cfg)
+        run, out = self._exclude()
+        self.assertEqual(run.returncode, 0, "the exclude step failed on case-variant config entries: " + run.stdout + run.stderr)
+        for gone in ("docs/licensed-data", "Docs/LICENSED-DATA", "catalog/metrics.json", "METRICS.JSON"):
+            self.assertFalse((self.repo / gone).exists() or (self.repo / gone).is_symlink(), f"{gone} stayed in the checkout")
+        for kept in ("catalog/other.json", "docs/licensed-data-old/c.txt", "src/a.txt"):
+            self.assertTrue((self.repo / kept).exists(), f"{kept} left the checkout")
+        self.assertNotIn("paths", out, "exclude must not write raw paths to step outputs")
+        self.assertTrue(self.paths_file.is_file(), "exclude did not write PATHS_FILE")
+        self.assertEqual(json.loads(self.paths_file.read_text(encoding="utf-8")), ["DOCS/Licensed-Data", "CATALOG/METRICS.JSON", "metrics.json"])
+
+    def test_a_change_touching_an_excluded_path_never_reaches_claude(self) -> None:
+        config_with_sub = _cfg([
+            _entry("docs/licensed-data/"),
+            _entry("catalog/metrics.json", "generated"),
+            _entry("metrics.json", "generated"),
+            _entry("modules/vendor/data.txt"),
+        ])
+        cases = {
+            "a file added in an excluded folder": ([_change("docs/licensed-data/new.txt", "added")], "docs/licensed-data"),
+            "an excluded file changed": ([_change("catalog/metrics.json")], "catalog/metrics.json"),
+            "a single-segment excluded file changed": ([_change("metrics.json")], "metrics.json"),
+            "an excluded file renamed away": ([_change("catalog/moved.json", "renamed", previous="catalog/metrics.json")], "catalog/metrics.json"),
+            "a file renamed into an excluded folder": ([_change("docs/licensed-data/b.txt", "renamed", previous="src/b.txt")], "docs/licensed-data"),
+            "an excluded path in another letter case": ([_change("DOCS/Licensed-Data/x.txt", "added")], "docs/licensed-data"),
+            "an excluded folder named as a file": ([_change("docs/licensed-data", "added")], "docs/licensed-data"),
+            "an excluded file removed": ([{**_change("catalog/metrics.json", "removed"), "sha": None}], "catalog/metrics.json"),
+            "a submodule gitlink ancestor of an excluded path": ([_change("modules/vendor")], "modules/vendor/data.txt"),
+        }
+        for label, (changes, hit) in cases.items():
+            with self.subTest(label):
+                self._reset()
+                ran = self._job(config_with_sub, changes)
+                self.assertEqual(ran["exclude"].returncode, 0, f"{label}: the exclude step failed")
+                self.assertIn("gate", ran, f"{label}: the gate did not run")
+                # The gate exits 0 so GitHub Actions preserves jobs.review.outputs.excluded for the post job, while
+                # every step after the gate is skipped by its if condition.
+                self.assertEqual(ran["gate"].returncode, 0, f"{label}: the gate failed instead of handing off to post")
+                self.assertIn("A person must review it", ran["gate"].stdout + ran["gate"].stderr)
+                self.assertNotIn("fetch", ran, f"{label}: the change was fetched")
+                self.assertFalse((self.ctx / "head").exists() or (self.ctx / "pr.diff").exists(), f"{label}: head/ or pr.diff was written")
+                excluded = ran["outputs"].get("excluded", "")
+                self.assertEqual(json.loads(excluded or "null"), [hit], f"{label}: the gate's output doesn't name the excluded path")
+                post, bodies = self._post(excluded, review_result="success")
+                self.assertNotEqual(post.returncode, 0, f"{label}: the post job passed")
+                self.assertTrue(len(bodies) == 1, f"{label}: the post job did not post one comment")
+                self.assertTrue(bodies[0].startswith(f"Claude review (Opus) at {HEAD}: BLOCK"), f"{label}: not a BLOCK")
+                self.assertIn(f"`{hit}`", bodies[0])
+                self.assertIn("A person must review it", bodies[0])
+
+    def test_a_credential_shaped_excluded_path_is_withheld(self) -> None:
+        # Excluded path names travel through job outputs and the post job's comment, so credential-shaped entries
+        # (alone or joined across entries) must be withheld in the gate and again in the post job.
+        cred_token = "ghs_1234567_" + FAKE_JWT[:24]
+        head_part, tail_part = "ghs_1234567_", FAKE_JWT[:24]
+        cases = {
+            "single credential-shaped path": ([_entry(f"docs/{cred_token}/a.txt")], [_change(f"docs/{cred_token}/a.txt")], cred_token),
+            "credential split across two excluded paths": ([_entry(f"docs/{head_part}"), _entry(tail_part)],
+                                                           [_change(f"docs/{head_part}/a.txt"), _change(f"{tail_part}/b.txt")], tail_part),
+        }
+        for label, entries, changes, secret in ((k, *v) for k, v in cases.items()):
+            with self.subTest(label):
+                self._reset()
+                ran = self._job(_cfg(entries), changes)
+                self.assertEqual(ran["exclude"].returncode, 0, f"{label}: exclude failed")
+                self.assertNotIn("paths", ran["exclude_outputs"], f"{label}: exclude wrote raw paths to step outputs")
+                self.assertNotIn(secret, ran["exclude"].stdout + ran["exclude"].stderr)
+                self.assertEqual(ran["gate"].returncode, 0, f"{label}: gate failed")
+                self.assertFalse(self.paths_file.exists(), f"{label}: gate left PATHS_FILE on disk")
+                self.assertNotIn("fetch", ran, f"{label}: fetch ran")
+                excluded = ran["outputs"].get("excluded", "")
+                self.assertEqual(excluded, "withheld", f"{label}: gate did not withhold credential-shaped path")
+                self.assertNotIn(secret, ran["gate"].stdout + ran["gate"].stderr + excluded)
+                post, bodies = self._post(excluded, review_result="success")
+                self.assertNotEqual(post.returncode, 0, f"{label}: post job passed")
+                self.assertEqual(len(bodies), 1)
+                self.assertIn("(path names withheld)", bodies[0])
+                self.assertNotIn(secret, bodies[0])
+        # Even when a PR does not touch a credential-shaped excluded path, exclude writes no raw step output, removes
+        # the raw base config from the checkout, and gate removes PATHS_FILE before Claude can start.
+        self._reset()
+        ran = self._job(_cfg([_entry(f"docs/{cred_token}/a.txt")]), [_change("src/other.txt")])
+        self.assertEqual(ran["exclude"].returncode, 0)
+        self.assertEqual(ran["gate"].returncode, 0)
+        self.assertNotIn("paths", ran["exclude_outputs"])
+        self.assertFalse((self.repo / CONFIG).exists() or (self.repo / CONFIG).is_symlink(), "raw review config stayed in checkout before Claude starts")
+        self.assertFalse(self.paths_file.exists() or self.paths_file.is_symlink(), "gate left PATHS_FILE on disk before Claude starts")
+        self.assertNotIn(cred_token, ran["exclude"].stdout + ran["exclude"].stderr + ran["gate"].stdout + ran["gate"].stderr)
+        # Defense-in-depth: even if a credential-shaped JSON array reached post directly, post withholds its names.
+        self._reset()
+        self._fetch(changed_files=1, listed=1, run_step=False)
+        post, bodies = self._post(json.dumps([f"docs/{cred_token}"]), review_result="success")
+        self.assertNotEqual(post.returncode, 0)
+        self.assertEqual(len(bodies), 1)
+        self.assertIn("(path names withheld)", bodies[0])
+        self.assertNotIn(cred_token, bodies[0])
+
+    def test_a_large_manifest_does_not_hit_argv_limits(self) -> None:
+        # 291 changed files with ~520-byte names exceed Linux's 128 KiB single-argument limit if passed via --argjson.
+        long_dir = "/".join(["d" * 40] * 12)
+        changes = [_change(f"{long_dir}/file-{i:03d}.txt") for i in range(291)]
+        ran = self._job(CONFIG_OK, changes)
+        self.assertEqual(ran["exclude"].returncode, 0)
+        self.assertEqual(ran["gate"].returncode, 0, "gate failed on a 291-file long-path manifest: " + ran["gate"].stdout + ran["gate"].stderr)
+        self.assertNotIn("excluded", ran["outputs"])
+        self.assertIn("fetch", ran)
+
+    def _reset(self) -> None:
+        shutil.rmtree(self.ctx, ignore_errors=True)
+        shutil.rmtree(self.stub / "posted", ignore_errors=True)
+        self.paths_file.unlink(missing_ok=True)
+        (self.repo / CONFIG).unlink(missing_ok=True)
+        for rel in CHECKOUT_FILES:
+            (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / rel).write_text("made-up text\n", encoding="utf-8")
+
+    def test_a_change_touching_no_excluded_path_reviews_as_today(self) -> None:
+        # A sibling whose name starts like an excluded folder's (or a sibling submodule) is not inside it.
+        cfg = _cfg([_entry("docs/licensed-data/"), _entry("catalog/metrics.json", "generated"), _entry("modules/vendor/data.txt")])
+        ran = self._job(cfg, [_change("catalog/other.json"), _change("docs/licensed-data-old/c.txt"),
+                              _change("modules/vendor-other/x.txt"), _change("src/new.txt", "renamed", previous="src/old.txt")])
+        self.assertEqual(ran["exclude"].returncode, 0, "the exclude step failed")
+        self.assertEqual(ran["gate"].returncode, 0, "the gate stopped a change that touches no excluded path")
+        self.assertNotIn("excluded", ran["outputs"])
+        self.assertFalse((self.repo / CONFIG).exists() or (self.repo / CONFIG).is_symlink(), "raw review config stayed in checkout before Claude starts")
+        self.assertFalse(self.paths_file.exists() or self.paths_file.is_symlink(), "gate left PATHS_FILE on disk before Claude starts")
+        self.assertEqual(ran["fetch"].returncode, 0, "the fetch failed")
+        self.assertEqual(self._check("APPROVE")["verdict"], "APPROVE")
+
+    def test_a_change_list_that_may_be_incomplete_stops_the_gate(self) -> None:
+        # The compare API lists at most 300 files; a list that falls short of the PR's count, hits the 300 cap, or
+        # describes a moved head or base could leave out the very file the config names, so the gate fails closed.
+        cases: dict[str, dict[str, Any]] = {
+            "the count differs": {"changes": [_change("src/b.txt")], "changed_files": 9},
+            "no usable count": {"changes": [_change("src/b.txt")], "changed_files": None},
+            "300 files at the compare API cap": {"changes": [_change(f"src/f{i}.txt") for i in range(299)], "changed_files": 300},
+            "the PR head moved": {"changes": [_change("src/b.txt")], "head": "9" * 40},
+            "the PR base moved": {"changes": [_change("src/b.txt")], "base_in_pr": "9" * 40},
+        }
+        for label, kwargs in cases.items():
+            with self.subTest(label):
+                self._reset()
+                ran = self._job(CONFIG_OK, **kwargs)
+                self.assertNotEqual(ran["gate"].returncode, 0, f"{label}: the gate let the change through")
+                self.assertIn("could not be read", ran["gate"].stdout + ran["gate"].stderr)
+                self.assertNotIn("excluded", ran["outputs"])
+                self.assertNotIn("fetch", ran)
+
+    def test_each_invalid_config_stops_the_review_with_fixed_text(self) -> None:
+        for label, (data, _phrase) in CONFIGS_REFUSED.items():
+            with self.subTest(label):
+                self._reset()
+                self._config(data)
+                run, out = self._exclude()
+                self.assertNotEqual(run.returncode, 0, f"{label}: the workflow accepted an invalid config")
+                self.assertIn("is not a valid review config", run.stdout + run.stderr)
+                self.assertNotIn(CONFIG_SENTINEL, (run.stdout + run.stderr).lower(), f"{label}: the step printed part of the config")
+                self.assertNotIn("paths", out, f"{label}: the step passed a path list on")
+                self.assertFalse(self.paths_file.exists(), f"{label}: the step wrote PATHS_FILE on invalid config")
+
+    def test_a_malformed_64kib_quote_config_fails_quickly(self) -> None:
+        # Running --stream before the strict-1 string-stripping regex avoids quadratic regex time on malformed configs.
+        self._reset()
+        self._config(b'"' * 65536)
+        run = self._run(_step(self.wf, "review", "exclude"), self._env(PATHS_FILE=str(self.paths_file)),
+                        timeout=5, cwd=self.repo)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("is not a valid review config", run.stdout + run.stderr)
+        self.assertFalse(self.paths_file.exists())
+
+    def test_a_link_is_refused_not_followed(self) -> None:
+        outside = self.tmp / "outside"
+        (outside / "licensed-data").mkdir(parents=True)
+        (outside / "licensed-data" / "a.txt").write_text("made-up text\n", encoding="utf-8")
+        (outside / "config.json").write_bytes(CONFIG_OK)
+        (outside / "claude-review-config.json").write_bytes(CONFIG_OK)
+
+        def cleanup_links() -> None:
+            if self.paths_file.is_symlink():
+                self.paths_file.unlink()
+            for name in ("docs", "Docs", ".github"):
+                p = self.repo / name
+                if p.is_symlink():
+                    p.unlink()
+            for p in (self.repo / "catalog" / "metrics.json", self.repo / "docs" / "licensed-data",
+                      self.repo / "docs" / "licensed-data" / "sub" / "link"):
+                if p.is_symlink():
+                    p.unlink()
+            shutil.rmtree(self.repo / "vendor", ignore_errors=True)
+
+        def plant_leaf_file_link() -> None:
+            (self.repo / "catalog" / "metrics.json").unlink()
+            (self.repo / "catalog" / "metrics.json").symlink_to("../src/a.txt")
+            self._config(CONFIG_OK)
+
+        def plant_leaf_dir_link() -> None:
+            (self.repo / "vendor" / "raw").mkdir(parents=True)
+            (self.repo / "vendor" / "raw" / "secret.txt").write_text("made-up text\n", encoding="utf-8")
+            shutil.rmtree(self.repo / "docs" / "licensed-data")
+            (self.repo / "docs" / "licensed-data").symlink_to("../vendor/raw")
+            self._config(CONFIG_OK)
+
+        def plant_nested_link(entries: list[dict[str, Any]]) -> None:
+            (self.repo / "vendor" / "raw").mkdir(parents=True)
+            (self.repo / "vendor" / "raw" / "secret.txt").write_text("made-up text\n", encoding="utf-8")
+            (self.repo / "docs" / "licensed-data" / "sub" / "link").symlink_to("../../../vendor/raw/secret.txt")
+            self._config(_cfg(entries))
+
+        cases = {
+            "a parent folder that is a link": lambda: (shutil.rmtree(self.repo / "docs"), (self.repo / "docs").symlink_to(outside), self._config(CONFIG_OK)),
+            "a parent folder in another case that is a link": lambda: ((self.repo / "Docs").symlink_to(outside), self._config(CONFIG_OK)),
+            "an excluded leaf file that is a link": plant_leaf_file_link,
+            "an excluded leaf folder that is a link": plant_leaf_dir_link,
+            "a link inside an excluded folder": lambda: plant_nested_link([_entry("docs/licensed-data/")]),
+            "overlapping excluded folder then nested link": lambda: plant_nested_link([_entry("docs/licensed-data/"), _entry("docs/licensed-data/sub/link")]),
+            "overlapping nested link then excluded folder": lambda: plant_nested_link([_entry("docs/licensed-data/sub/link"), _entry("docs/licensed-data/")]),
+            "a config that is a link": lambda: (self.repo / CONFIG).symlink_to(outside / "config.json"),
+            "the .github folder as a link": lambda: (shutil.rmtree(self.repo / ".github"), (self.repo / ".github").symlink_to(outside)),
+            "the excluded-path handoff is a link": lambda: (self._config(CONFIG_OK), self.paths_file.symlink_to(outside / "config.json")),
+        }
+        for label, plant in cases.items():
+            with self.subTest(label):
+                cleanup_links()
+                self._reset()
+                plant()
+                run, out = self._exclude()
+                self.assertNotEqual(run.returncode, 0, f"{label}: accepted")
+                self.assertTrue((outside / "licensed-data" / "a.txt").exists(), f"{label}: a file outside the checkout was deleted")
+                self.assertTrue((outside / "config.json").exists(), f"{label}: linked handoff target was deleted")
+                self.assertTrue((self.repo / "src" / "a.txt").exists(), f"{label}: a linked in-repo file was deleted")
+                if (self.repo / "vendor" / "raw").exists():
+                    self.assertTrue((self.repo / "vendor" / "raw" / "secret.txt").exists(), f"{label}: a linked in-repo folder target was deleted")
+                if "nested" in label or "inside" in label:
+                    self.assertTrue((self.repo / "docs" / "licensed-data" / "a.txt").exists(), f"{label}: deletion ran before link preflight finished")
+                self.assertNotIn("paths", out)
+                if label == "the excluded-path handoff is a link":
+                    self.assertTrue(self.paths_file.is_symlink(), f"{label}: exclude unlinked the handoff symlink instead of refusing it")
+                    self.assertTrue((self.repo / "docs" / "licensed-data" / "a.txt").exists(), f"{label}: deletion ran despite handoff symlink")
+                else:
+                    self.assertFalse(self.paths_file.exists(), f"{label}: PATHS_FILE was written on failure")
 
 
 if __name__ == "__main__":
