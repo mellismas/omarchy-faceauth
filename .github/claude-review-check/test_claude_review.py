@@ -38,7 +38,7 @@ SHA = "acfe7992852970efb4fee683d63d628e3e52df67"
 CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 # The workflow's steps run on ubuntu-latest, so the tests that run them need a POSIX system as well as bash and jq.
 # Git Bash and a WinGet jq pass a bash-and-jq check on Windows, but the steps' environment and paths are POSIX, so
-# there every step test failed; off POSIX the two step classes are skipped, with this reason, rather than run. Tests
+# there every step test failed; off POSIX the three step classes are skipped, with this reason, rather than run. Tests
 # that only read the workflow file live in BoundaryTest, which runs everywhere.
 STEPS_RUN = os.name == "posix" and bool(shutil.which("bash")) and bool(shutil.which("jq"))
 STEPS_SKIP = "the workflow's steps run on ubuntu-latest: needs a POSIX system with bash and jq"
@@ -76,23 +76,311 @@ esac
 """
 
 
+def _workflow_text() -> str:
+    # CLAUDE_REVIEW_WORKFLOW can name any file, so a read or decode failure fails with fixed text. `from None`
+    # keeps the original error out of the log: chained, it would print part of the file or its path.
+    try:
+        return WORKFLOW.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise AssertionError("the workflow file could not be read as UTF-8 text") from None
+
+
 def _workflow() -> dict[str, Any]:
-    return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    # Never keep the raw text or a non-mapping value in a failing frame: unittest --locals dumps frame locals.
+    try:
+        doc = yaml.safe_load(_workflow_text())
+    except AssertionError:
+        raise
+    except Exception:  # like check_boundary.py: YAML errors quote a line, tag constructor errors the value
+        raise AssertionError("the workflow file is not valid YAML") from None
+    if isinstance(doc, dict):
+        return doc
+    del doc
+    raise AssertionError("the workflow file is not a YAML mapping")
+
+
+def _extract_job_steps(wf: dict[str, Any], job: str) -> list[dict[str, Any]] | None:
+    jobs = wf.get("jobs")
+    job_obj = jobs.get(job) if isinstance(jobs, dict) else None
+    steps = job_obj.get("steps") if isinstance(job_obj, dict) else None
+    if isinstance(steps, list) and all(isinstance(step, dict) for step in steps):
+        return steps
+    return None
+
+
+def _review_steps_env_error(steps: list[dict[str, Any]], forbidden: str, forbidden_msg: str) -> str | None:
+    for step in steps:
+        # A present env must be a mapping, even an explicit null; only an absent key means no env.
+        if "env" in step and not isinstance(step["env"], dict):
+            return "a review step's env is not a mapping"
+        env = step.get("env", {})
+        # GitHub takes only scalar env values, and only text can hold the expression. Nothing is converted to
+        # text: an integer past Python's digit limit raises, and an alias chain would expand without end.
+        if not all(value is None or isinstance(value, (str, bool, int, float)) for value in env.values()):
+            return "a review step's env value is not a scalar"
+        if not all(not isinstance(value, str) or forbidden not in value for value in env.values()):
+            return forbidden_msg
+    return None
+
+
+def _claude_output_env_error() -> str | None:
+    steps = _extract_job_steps(_workflow(), "review")
+    if steps is None:
+        return "the review job has no list of steps"
+    problem = _review_steps_env_error(steps, "steps.claude.outputs.structured_output", "a review step's env carries Claude's answer")
+    if problem is not None:
+        return problem
+    check_steps = [step for step in steps if step.get("id") == "check"]
+    if len(check_steps) != 1:
+        return "the review job has no single check step"
+    if "RESULT" in check_steps[0].get("env", {}):
+        return "the check step's env carries RESULT"
+    return None
+
+
+def _excluded_paths_env_error() -> str | None:
+    steps = _extract_job_steps(_workflow(), "review")
+    if steps is None:
+        return "the review job has no list of steps"
+    problem = _review_steps_env_error(steps, "steps.exclude.outputs", "a review step's env carries exclude's raw step output")
+    if problem is not None:
+        return problem
+    exclude = [step for step in steps if step.get("id") == "exclude"]
+    if len(exclude) != 1:
+        return "the review job has no single exclude step"
+    gate = [step for step in steps if step.get("id") == "gate"]
+    if len(gate) != 1:
+        return "the review job has no single gate step"
+    if "PATHS" in gate[0].get("env", {}):
+        return "the gate step's env carries PATHS"
+    expected = "${{ runner.temp }}/claude-review-excluded.json"
+    if exclude[0].get("env", {}).get("PATHS_FILE") != expected:
+        return "exclude does not write PATHS_FILE"
+    if gate[0].get("env", {}).get("PATHS_FILE") != expected:
+        return "gate does not read PATHS_FILE"
+    return None
+
+
+def _hidden_characters_error() -> str | None:
+    defs = [line.strip() for line in _workflow_text().splitlines() if line.strip().startswith("def unseen:")]
+    if len(defs) != 3:
+        return "the check step, the post step's publisher, and its screen must each define unseen once"
+    if len(set(defs)) != 1:
+        return "the screens and the publisher must remove the same characters"
+    return None
+
+
+def _dump_workflow(wf: dict[str, Any]) -> tuple[str | None, str | None]:
+    try:
+        return yaml.safe_dump({("on" if k is True else k): v for k, v in wf.items()}, sort_keys=False), None
+    except Exception:
+        return None, "the workflow could not be serialized as YAML"
+
+
+def _find_checkout_in_steps(steps: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for step in steps:
+        uses = step.get("uses")
+        if isinstance(uses, str) and uses.startswith("actions/checkout"):
+            return step
+    return None
+
+
+def _run_exclusion_order_checks(
+    check_wf: Callable[[dict[str, Any]], tuple[int, list[str]]],
+) -> tuple[list[tuple[str, str | None]], str | None]:
+    wf = _workflow()
+    steps = _extract_job_steps(wf, "review")
+    if steps is None:
+        return [], "the review job has no list of steps"
+    ids = [step.get("id") for step in steps]
+    if ids.count("exclude") != 1 or ids.count("gate") != 1:
+        return [], "the review job has no single exclude and gate step"
+    roles = ("exclude", "gate", "Refuse debug logging", "Fetch the change", "prompt", "claude", "check")
+    resolved: dict[str, int] = {}
+    for key in roles:
+        matches = [i for i, step in enumerate(steps) if key in (step.get("id"), step.get("name"))]
+        if not matches:
+            return [], f"no step {key!r} in job 'review' of the workflow"
+        if len(matches) != 1:
+            return [], f"the review job has multiple {key!r} steps"
+        resolved[key] = matches[0]
+    if len(set(resolved.values())) != len(roles):
+        return [], "the review job's required exclusion-order steps are not distinct"
+    if _find_checkout_in_steps(steps) is None:
+        return [], "the review job has no checkout step"
+
+    def index(w: dict[str, Any], key: str) -> int:
+        return next(i for i, s in enumerate(w["jobs"]["review"]["steps"]) if key in (s.get("id"), s.get("name")))
+
+    def move(w: dict[str, Any], key: str, before: str) -> None:
+        st = w["jobs"]["review"]["steps"]
+        step = st.pop(index(w, key))
+        st.insert(index(w, before), step)
+
+    cases: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
+        "no exclude step": (lambda w: w["jobs"]["review"]["steps"].pop(index(w, "exclude")), "no single run step with id exclude"),
+        "no gate step": (lambda w: w["jobs"]["review"]["steps"].pop(index(w, "gate")), "no single run step with id gate"),
+        "two gate steps": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), copy.deepcopy(w["jobs"]["review"]["steps"][index(w, "gate")])), "no single run step with id gate"),
+        "two gate steps, other case": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), {"id": "GATE", "run": "true"}), "no single run step with id gate"),
+        "the exclude step before the checkout": (lambda w: move(w, "exclude", "Refuse debug logging"), "a checkout comes after the exclude step"),
+        "a second checkout after the exclude step": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), copy.deepcopy(_checkout(w))), "a checkout comes after the exclude step"),
+        "the gate before the exclude step": (lambda w: move(w, "gate", "exclude"), "the gate step comes before the exclude step"),
+        "the fetch before the gate": (lambda w: move(w, "Fetch the change", "gate"), "before the gate step"),
+        "the Claude step before the gate": (lambda w: move(w, "claude", "gate"), "before the gate step"),
+        "the fetch after the Claude step": (lambda w: move(w, "claude", "Fetch the change"), "fetched after the Claude step"),
+        "the gate may fail and go on": (lambda w: w["jobs"]["review"]["steps"][index(w, "gate")].__setitem__("continue-on-error", True), "sets if or continue-on-error"),
+        "the exclude step may fail and go on": (lambda w: w["jobs"]["review"]["steps"][index(w, "exclude")].__setitem__("continue-on-error", True), "sets if or continue-on-error"),
+        "a step between exclude and gate sets continue-on-error": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), {"run": "true", "continue-on-error": True}), "sets if or continue-on-error"),
+        "a step between exclude and gate sets if": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), {"run": "true", "if": "${{ always() }}"}), "sets if or continue-on-error"),
+        "the fetch runs after a stop": (lambda w: w["jobs"]["review"]["steps"][index(w, "Fetch the change")].__setitem__("if", "${{ always() }}"), "does not guard against steps.gate.outputs.excluded"),
+        "the prompt runs after a stop": (lambda w: w["jobs"]["review"]["steps"][index(w, "prompt")].__setitem__("if", "${{ !cancelled() }}"), "does not guard against steps.gate.outputs.excluded"),
+        "the fetch drops its gate guard": (lambda w: w["jobs"]["review"]["steps"][index(w, "Fetch the change")].pop("if", None), "does not guard against steps.gate.outputs.excluded"),
+        "the Claude step drops its gate guard": (lambda w: w["jobs"]["review"]["steps"][index(w, "claude")].pop("if", None), "does not guard against steps.gate.outputs.excluded"),
+        "the check step drops its gate guard": (lambda w: w["jobs"]["review"]["steps"][index(w, "check")].pop("if", None), "does not guard against steps.gate.outputs.excluded"),
+        "the check step may fail and go on": (lambda w: w["jobs"]["review"]["steps"][index(w, "check")].__setitem__("continue-on-error", True), "sets continue-on-error after the gate step"),
+    }
+    results: list[tuple[str, str | None]] = []
+    for label, (mutate, phrase) in cases.items():
+        try:
+            mutated = copy.deepcopy(wf)
+            mutate(mutated)
+            code, messages = check_wf(mutated)
+        except AssertionError as exc:
+            results.append((label, str(exc)))
+            continue
+        except Exception:
+            return [], "the workflow could not be copied or mutated cleanly"
+        if code != 1:
+            results.append((label, f"{label}: not refused"))
+        elif not any(phrase in m for m in messages):
+            results.append((label, f"{label}: no message names the rule broken"))
+        else:
+            results.append((label, None))
+    return results, None
+
+
+def _missing_deny_list_error(check_wf: Callable[[dict[str, Any]], tuple[int, list[str]]]) -> str | None:
+    wf = _workflow()
+    claude, err = _find_claude(wf)
+    if err is not None or claude is None:
+        return err
+    with_map = claude.get("with")
+    claude_args = with_map.get("claude_args") if isinstance(with_map, dict) else None
+    if not isinstance(claude_args, str):
+        return "the Claude step has no string claude_args"
+    with_map["claude_args"] = "\n".join(line for line in claude_args.splitlines() if not line.startswith("--disallowedTools"))
+    try:
+        code, messages = check_wf(wf)
+    except AssertionError as exc:
+        return str(exc)
+    except Exception:
+        return "the workflow could not be checked cleanly"
+    if code != 1:
+        return "removing --disallowedTools was not refused"
+    for tool in READS:
+        for path in PROTECTED:
+            if not _deny_gap(messages, tool, path):
+                return f"missing deny-list check did not report {tool} on {path}"
+    return None
+
+
+def _debug_guard_spec(wf: dict[str, Any]) -> tuple[str | None, str | None]:
+    steps = _extract_job_steps(wf, "review")
+    if steps is None:
+        return None, "the review job has no list of steps"
+    guard = next((i for i, step in enumerate(steps) if step.get("name") == "Refuse debug logging"), None)
+    if guard is None:
+        return None, "no step 'Refuse debug logging' in job 'review' of the workflow"
+    claude = next((i for i, step in enumerate(steps)
+                   if isinstance(step.get("uses"), str) and step["uses"].startswith("anthropics/claude-code-action")), None)
+    if claude is None:
+        return None, "the review job has no Claude step"
+    if not (guard < claude):
+        return None, "the debug guard must run before the Claude step"
+    step = steps[guard]
+    script = step.get("run")
+    if not isinstance(script, str):
+        return None, "step 'Refuse debug logging' in job 'review' has no run script"
+    if "env" in step and not isinstance(step["env"], dict):
+        return None, "the debug guard step's env is not a mapping"
+    raw_settings = step.get("env", {}).get("DEBUG_SETTINGS", "")
+    if not isinstance(raw_settings, str):
+        return None, "the debug guard step's DEBUG_SETTINGS is not a string"
+    for name in ("secrets.ACTIONS_RUNNER_DEBUG", "vars.ACTIONS_RUNNER_DEBUG", "secrets.ACTIONS_STEP_DEBUG", "vars.ACTIONS_STEP_DEBUG"):
+        if f"({name} != '' && {name} != 'false')" not in raw_settings:
+            return None, f"the guard must count any {name} but empty or false as on"
+    return script, None
+
+
+def _fetch_step_if(wf: dict[str, Any]) -> tuple[str | None, str | None]:
+    steps = _extract_job_steps(wf, "review")
+    if steps is None:
+        return None, "the review job has no list of steps"
+    for step in steps:
+        if step.get("name") == "Fetch the change":
+            cond = step.get("if", "")
+            if not isinstance(cond, str):
+                return None, "step 'Fetch the change' in job 'review' has a non-string if condition"
+            return re.sub(r"\s+", " ", cond).strip(), None
+    return None, "the review job has no Fetch the change step"
+
+
+def _find_step(wf: dict[str, Any], job: str, key: str) -> tuple[str | None, str | None]:
+    steps = _extract_job_steps(wf, job)
+    if steps is None:
+        return None, f"the {job} job has no list of steps"
+    for step in steps:
+        if key in (step.get("id"), step.get("name")):
+            run = step.get("run")
+            if isinstance(run, str):
+                return run, None
+            return None, f"step {key!r} in job {job!r} has no run script"
+    return None, f"no step {key!r} in job {job!r} of the workflow"
 
 
 def _step(wf: dict[str, Any], job: str, key: str) -> str:
-    for step in wf["jobs"][job]["steps"]:
-        if key in (step.get("id"), step.get("name")):
-            return step["run"]
-    raise AssertionError(f"no step {key!r} in job {job!r} of {WORKFLOW}")
+    run, err = _find_step(wf, job, key)
+    if err is None and run is not None:
+        return run
+    del wf, run
+    raise AssertionError(err)
+
+
+def _find_claude(wf: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    steps = _extract_job_steps(wf, "review")
+    if steps is None:
+        return None, "the review job has no list of steps"
+    for step in steps:
+        uses = step.get("uses")
+        if isinstance(uses, str) and uses.startswith("anthropics/claude-code-action"):
+            return step, None
+    return None, "the review job has no Claude step"
 
 
 def _claude(wf: dict[str, Any]) -> dict[str, Any]:
-    return next(s for s in wf["jobs"]["review"]["steps"] if str(s.get("uses", "")).startswith("anthropics/claude-code-action"))
+    step, err = _find_claude(wf)
+    if err is None and step is not None:
+        return step
+    del wf, step
+    raise AssertionError(err)
+
+
+def _find_checkout(wf: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    steps = _extract_job_steps(wf, "review")
+    if steps is None:
+        return None, "the review job has no list of steps"
+    step = _find_checkout_in_steps(steps)
+    if step is not None:
+        return step, None
+    return None, "the review job has no checkout step"
 
 
 def _checkout(wf: dict[str, Any]) -> dict[str, Any]:
-    return next(s for s in wf["jobs"]["review"]["steps"] if str(s.get("uses", "")).startswith("actions/checkout"))
+    step, err = _find_checkout(wf)
+    if err is None and step is not None:
+        return step
+    del wf, step
+    raise AssertionError(err)
 
 
 def _args(wf: dict[str, Any], old: str, new: str) -> None:
@@ -336,14 +624,9 @@ class BoundaryTest(unittest.TestCase):
                 self.assertTrue(any("workflow as a whole" in m for m in messages), messages)
 
     def test_a_missing_deny_list_names_every_gap(self) -> None:
-        wf = copy.deepcopy(_workflow())
-        c = _claude(wf)["with"]
-        c["claude_args"] = "\n".join(line for line in c["claude_args"].splitlines() if not line.startswith("--disallowedTools"))
-        code, messages = self._check_wf(wf)
-        self.assertEqual(code, 1, messages)
-        for tool in READS:
-            for path in PROTECTED:
-                self.assertTrue(_deny_gap(messages, tool, path), f"{tool} on {path}: {messages}")
+        problem = _missing_deny_list_error(self._check_wf)
+        if problem is not None:
+            self.fail(problem)
 
     def _check_text(self, text: str) -> tuple[int, list[str]]:
         with tempfile.TemporaryDirectory() as tmp:
@@ -352,16 +635,17 @@ class BoundaryTest(unittest.TestCase):
             return check(p)
 
     def _check_wf(self, wf: dict[str, Any]) -> tuple[int, list[str]]:
-        text = yaml.safe_dump({("on" if k is True else k): v for k, v in wf.items()}, sort_keys=False)
+        text, err = _dump_workflow(wf)
+        if err is not None or text is None:
+            del wf, text
+            raise AssertionError(err) from None
         return self._check_text(text)
 
     def test_boundary_holds_on_this_workflow(self) -> None:
-        code, messages = check(WORKFLOW)
-        self.assertEqual(code, 0, messages)
+        self.assertEqual(check(WORKFLOW)[0], 0, "the workflow failed the boundary check; run check_boundary.py on it")
 
     def test_a_dumped_copy_still_passes(self) -> None:
-        code, messages = self._check_wf(_workflow())
-        self.assertEqual(code, 0, messages)
+        self.assertEqual(self._check_wf(_workflow())[0], 0, "a dumped copy of the workflow failed the boundary check")
 
     def test_boundary_fails_on_the_workflow_before_the_two_job_design(self) -> None:
         code, messages = check(BEFORE_TWO_JOB)
@@ -518,48 +802,169 @@ class BoundaryTest(unittest.TestCase):
                 self.assertEqual(code, 2, messages)
                 self.assertTrue(messages and "Traceback" not in messages[0], messages)
 
-    def _workflow_text(self) -> str:
-        # CLAUDE_REVIEW_WORKFLOW can name any file, so a read or decode failure fails with fixed text. `from None`
-        # keeps the original error out of the log: chained, it would print part of the file.
-        try:
-            return WORKFLOW.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            raise self.failureException("the workflow file could not be read as UTF-8 text") from None
+    def test_the_workflow_loader_fails_with_fixed_text(self) -> None:
+        # CLAUDE_REVIEW_WORKFLOW can point any workflow-reading test at an arbitrary path; malformed YAML, unknown
+        # tags, non-UTF-8 bytes, missing files, non-mapping documents, missing job/step shapes, wrong PATHS_FILE
+        # values, and failing boundary checks must all end as FAIL with fixed text — never quoting file lines, keys,
+        # values, or the override path, even under unittest --locals.
+        sentinel = "MARKER_LINE_4K_SENTINEL"
+        stem = Path(__file__).stem
+        dumped = f"{stem}.BoundaryTest.test_a_dumped_copy_still_passes"
+        boundary = f"{stem}.BoundaryTest.test_boundary_holds_on_this_workflow"
+        excluded = f"{stem}.BoundaryTest.test_excluded_paths_never_go_through_step_env"
+        hidden = f"{stem}.BoundaryTest.test_both_jobs_remove_the_same_hidden_characters"
+        ordering = f"{stem}.BoundaryTest.test_the_exclusion_steps_come_before_the_session"
+        denylist = f"{stem}.BoundaryTest.test_the_deny_list_keeps_every_read_tool_off_each_protected_path"
+        missing_deny = f"{stem}.BoundaryTest.test_a_missing_deny_list_names_every_gap"
+        debug = f"{stem}.CoverageTest.test_debug_logging_stops_the_review_before_claude_starts"
+        deep_chain = "\n".join(
+            [f"x-deep: &n0 {{{sentinel}: {sentinel}}}"]
+            + [f"x-deep: &n{i} {{k: *n{i - 1}}}" for i in range(1, 601)]
+        ) + "\n"
+        cases: dict[str, tuple[str, bytes | None, str]] = {
+            "YAML syntax error": (dumped, f"name: x\non: [{sentinel}\njobs: {{}}\n".encode("utf-8"), "not valid YAML"),
+            "unknown YAML tag": (dumped, f"name: !{sentinel} value\njobs: {{}}\n".encode("utf-8"), "not valid YAML"),
+            "non-UTF-8 bytes": (dumped, b"name: x\nsecret: \xff\xfe" + sentinel.encode("ascii") + b"\n", "could not be read as UTF-8 text"),
+            "missing file": (dumped, None, "could not be read as UTF-8 text"),
+            "non-mapping YAML": (dumped, f"- {sentinel}\n".encode("utf-8"), "not a YAML mapping"),
+            "boundary failure on dumped copy": (dumped, f"on: {{pull_request_target: null}}\npermissions: {{}}\njobs:\n  {sentinel}: {{steps: []}}\n".encode("utf-8"), "failed the boundary check"),
+            "dumped copy with oversized hex int": (dumped, f"jobs:\n  {sentinel}:\n    v: 0x{'f' * 5000}\n".encode("utf-8"), "could not be serialized as YAML"),
+            "boundary failure on WORKFLOW": (boundary, f"on: {{pull_request_target: null}}\npermissions: {{}}\njobs:\n  {sentinel}: {{steps: []}}\n".encode("utf-8"), "failed the boundary check"),
+            "excluded-paths on empty file": (excluded, b"", "not a YAML mapping"),
+            "excluded-paths on YAML sequence": (excluded, f"- {sentinel}\n".encode("utf-8"), "not a YAML mapping"),
+            "excluded-paths on missing review job": (excluded, f"jobs: {{{sentinel}: {{}}}}\n".encode("utf-8"), "the review job has no list of steps"),
+            "excluded-paths on empty steps": (excluded, b"jobs:\n  review:\n    steps: []\n", "the review job has no single exclude step"),
+            "excluded-paths on wrong PATHS_FILE": (
+                excluded,
+                (
+                    "jobs:\n  review:\n    steps:\n"
+                    f"      - id: exclude\n        env: {{PATHS_FILE: {sentinel}}}\n"
+                    "      - id: gate\n        env: {PATHS_FILE: '${{ runner.temp }}/claude-review-excluded.json'}\n"
+                ).encode("utf-8"),
+                "exclude does not write PATHS_FILE",
+            ),
+            "excluded-paths on wrong gate PATHS_FILE": (
+                excluded,
+                (
+                    "jobs:\n  review:\n    steps:\n"
+                    "      - id: exclude\n        env: {PATHS_FILE: '${{ runner.temp }}/claude-review-excluded.json'}\n"
+                    f"      - id: gate\n        env: {{PATHS_FILE: {sentinel}}}\n"
+                ).encode("utf-8"),
+                "gate does not read PATHS_FILE",
+            ),
+            "hidden characters missing definition": (hidden, f"def unseen: {sentinel};\n".encode("utf-8"), "each define unseen once"),
+            "hidden characters differing definitions": (hidden, f"def unseen: a;\ndef unseen: b;\ndef unseen: {sentinel};\n".encode("utf-8"), "remove the same characters"),
+            "exclusion ordering missing exclude and gate": (ordering, f"jobs:\n  review:\n    steps:\n      - id: {sentinel}\n".encode("utf-8"), "no single exclude and gate step"),
+            "exclusion ordering missing later step": (ordering, f"jobs:\n  review:\n    steps:\n      - id: exclude\n      - id: gate\n      - name: {sentinel}\n".encode("utf-8"), "no step 'Refuse debug logging'"),
+            "exclusion ordering with one step in two roles": (
+                ordering,
+                (
+                    "jobs:\n  review:\n    steps:\n"
+                    f"      - uses: actions/checkout@{CHECKOUT_SHA}\n"
+                    f"      - id: exclude\n        name: Refuse debug logging\n        run: '{sentinel}'\n"
+                    "      - id: gate\n"
+                    "      - name: Fetch the change\n"
+                    "      - id: prompt\n"
+                    "      - id: claude\n"
+                    "      - id: check\n"
+                ).encode("utf-8"),
+                "steps are not distinct",
+            ),
+            "exclusion ordering with deeply nested aliases": (
+                ordering,
+                (
+                    deep_chain
+                    + "jobs:\n  review:\n    steps:\n"
+                    + f"      - uses: actions/checkout@{CHECKOUT_SHA}\n"
+                    + "      - name: Refuse debug logging\n"
+                    + "      - id: exclude\n"
+                    + "      - id: gate\n"
+                    + "      - name: Fetch the change\n"
+                    + "      - id: prompt\n"
+                    + "      - id: claude\n"
+                    + "      - id: check\n"
+                ).encode("utf-8"),
+                "could not be copied or mutated cleanly",
+            ),
+            "deny-list missing review job": (denylist, f"jobs: {{{sentinel}: {{}}}}\n".encode("utf-8"), "the review job has no list of steps"),
+            "deny-list missing Claude step": (denylist, f"jobs:\n  review:\n    steps:\n      - uses: {sentinel}\n".encode("utf-8"), "the review job has no Claude step"),
+            "missing deny-list without Claude step": (missing_deny, f"jobs:\n  review:\n    steps:\n      - uses: {sentinel}\n".encode("utf-8"), "the review job has no Claude step"),
+            "missing deny-list with deeply nested aliases": (
+                missing_deny,
+                (
+                    deep_chain
+                    + "jobs:\n  review:\n    steps:\n"
+                    + f"      - uses: anthropics/claude-code-action@{SHA}\n"
+                    + "        with:\n"
+                    + "          claude_args: --disallowedTools \"Read(./.git/**)\"\n"
+                ).encode("utf-8"),
+                "could not be serialized as YAML",
+            ),
+        }
+        if STEPS_RUN:
+            approve = f"{stem}.CoverageTest.test_a_complete_list_keeps_the_approve"
+            cases["coverage test on missing review job"] = (approve, f"jobs: {{{sentinel}: {{}}}}\n".encode("utf-8"), "the review job has no list of steps")
+            cases["coverage test on missing fetch step"] = (approve, f"jobs:\n  review:\n    steps:\n      - name: {sentinel}\n".encode("utf-8"), "no step 'Fetch the change'")
+            cases["debug guard on empty steps"] = (debug, b"jobs:\n  review:\n    steps: []\n", "no step 'Refuse debug logging'")
+            cases["debug guard missing Claude step with oversized uses"] = (
+                debug,
+                f"jobs:\n  review:\n    steps:\n      - name: Refuse debug logging\n        run: 'true'\n      - uses: 0x{'f' * 5000}\n        name: {sentinel}\n".encode("utf-8"),
+                "the review job has no Claude step",
+            )
+            cases["debug guard with non-string DEBUG_SETTINGS"] = (
+                debug,
+                (
+                    "jobs:\n  review:\n    steps:\n"
+                    f"      - name: Refuse debug logging\n        run: 'true'\n        env: {{DEBUG_SETTINGS: 0x{'f' * 5000}, NOTE: {sentinel}}}\n"
+                    f"      - uses: anthropics/claude-code-action@{SHA}\n"
+                ).encode("utf-8"),
+                "DEBUG_SETTINGS is not a string",
+            )
+        for label, (target, raw, phrase) in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                planted = Path(tmp) / f"{sentinel}.yml"
+                if raw is not None:
+                    planted.write_bytes(raw)
+                try:
+                    run = subprocess.run([sys.executable, "-B", "-m", "unittest", "--locals", target], cwd=HERE,  # nosec B603 - fixed argv
+                                         env={**os.environ, "CLAUDE_REVIEW_WORKFLOW": str(planted), "PYTHONIOENCODING": "utf-8"},
+                                         capture_output=True, text=True, encoding="utf-8", timeout=20, check=False)
+                except subprocess.TimeoutExpired:
+                    self.fail(f"{label}: the workflow loader check did not finish within 20 seconds")
+                out = run.stdout + run.stderr
+                self.assertNotEqual(run.returncode, 0, f"{label}: accepted malformed workflow")
+                self.assertTrue("FAIL: " in out, f"{label}: the workflow loader did not record a unittest FAIL")
+                self.assertTrue("ERROR: " not in out, f"{label}: the workflow loader crashed instead of failing cleanly")
+                self.assertTrue("During handling of" not in out and "direct cause" not in out,
+                                f"{label}: the workflow loader chained the underlying exception")
+                self.assertTrue(sentinel not in out, f"{label}: the workflow loader leaked file content, keys, or path")
+                self.assertTrue(phrase in out, f"{label}: the workflow loader failed without its fixed message")
 
-    def _workflow_doc(self) -> Any:
-        text = self._workflow_text()
-        try:
-            return yaml.safe_load(text)
-        except Exception:  # like check_boundary.py: YAML errors quote a line, tag constructor errors the value
-            raise self.failureException("the workflow file is not valid YAML") from None
+        # Direct step/action lookups must also guard missing jobs/steps without naming the override path.
+        with unittest.mock.patch.object(sys.modules[__name__], "WORKFLOW", Path(f"/nonexistent/{sentinel}.yml")):
+            with self.assertRaises(AssertionError) as missing_job:
+                _step({"jobs": {}}, "review", "fetch")
+            self.assertIn("the review job has no list of steps", str(missing_job.exception))
+            self.assertNotIn(sentinel, str(missing_job.exception))
+            with self.assertRaises(AssertionError) as missing_step:
+                _step({"jobs": {"review": {"steps": [{"name": sentinel}]}}}, "review", "fetch")
+            self.assertIn("no step 'fetch' in job 'review' of the workflow", str(missing_step.exception))
+            self.assertNotIn(sentinel, str(missing_step.exception))
+            with self.assertRaises(AssertionError) as missing_checkout:
+                _checkout({"jobs": {"review": {"steps": [{"uses": sentinel}]}}})
+            self.assertIn("the review job has no checkout step", str(missing_checkout.exception))
+            self.assertNotIn(sentinel, str(missing_checkout.exception))
 
     def test_claude_output_never_goes_through_step_env(self) -> None:
         # Reads the workflow only, so it runs on every system. GitHub prints a step's env at the top of its log, so
         # the unscreened answer must not travel in one.
         # Failure messages are fixed text: an assertion never echoes the workflow's keys or values.
-        wf = self._workflow_doc()
-        jobs = wf.get("jobs") if isinstance(wf, dict) else None
-        review = jobs.get("review") if isinstance(jobs, dict) else None
-        steps = review.get("steps") if isinstance(review, dict) else None
-        self.assertTrue(isinstance(steps, list) and all(isinstance(step, dict) for step in steps),
-                        "the review job has no list of steps")
-        for step in steps:
-            # A present env must be a mapping, even an explicit null; only an absent key means no env.
-            self.assertTrue("env" not in step or isinstance(step["env"], dict), "a review step's env is not a mapping")
-            env = step.get("env", {})
-            # GitHub takes only scalar env values, and only text can hold the expression. Nothing is converted to
-            # text: an integer past Python's digit limit raises, and an alias chain would expand without end.
-            self.assertTrue(all(value is None or isinstance(value, (str, bool, int, float)) for value in env.values()),
-                            "a review step's env value is not a scalar")
-            self.assertTrue(all(not isinstance(value, str) or "steps.claude.outputs.structured_output" not in value
-                                for value in env.values()),
-                            "a review step's env carries Claude's answer")
-        check = [step for step in steps if step.get("id") == "check"]
-        self.assertTrue(len(check) == 1, "the review job has no single check step")
-        self.assertTrue("RESULT" not in (check[0].get("env") or {}), "the check step's env carries RESULT")
+        problem = _claude_output_env_error()
+        if problem is not None:
+            self.fail(problem)
 
     def test_the_env_check_ends_cleanly_on_any_env_value(self) -> None:
-        # The env check reads the workflow CLAUDE_REVIEW_WORKFLOW names, so each planted workflow runs it in a child
+        # Both env checks read the workflow CLAUDE_REVIEW_WORKFLOW names, so each planted workflow runs them in a child
         # process, with a time limit (and on Linux a memory limit; macOS refuses one), so a check that would hang or
         # crash fails here instead of stalling the suite. A scalar the check can't turn into text (a hex integer over
         # Python's 4,300-digit limit) passes; a value that isn't a scalar (an alias chain, a list, a mapping) fails with
@@ -567,60 +972,61 @@ class BoundaryTest(unittest.TestCase):
         # check refuses it, and small enough that a regression that expands it can't exhaust a host with no memory limit.
         chain = "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n" + "".join(
             f"a{i}: &a{i} [" + ", ".join([f"*a{i - 1}"] * 10) + "]\n" for i in range(1, 6))
-        step = "jobs:\n  review:\n    steps:\n      - id: check\n        env: {V: %s}\n"
+        step = (
+            "jobs:\n  review:\n    steps:\n"
+            "      - id: exclude\n        env: {PATHS_FILE: '${{ runner.temp }}/claude-review-excluded.json', V: %s}\n"
+            "      - id: gate\n        env: {PATHS_FILE: '${{ runner.temp }}/claude-review-excluded.json'}\n"
+            "      - id: check\n"
+        )
         cases = {
             "a hex integer over 4,300 digits": (step % ("0x" + "f" * 5000), 0, None),
             "an alias chain": (chain + step % "*a5", 1, "a review step's env value is not a scalar"),
             "a list": (step % "[a, b]", 1, "a review step's env value is not a scalar"),
             "a mapping": (step % "{a: b}", 1, "a review step's env value is not a scalar"),
         }
-        target = f"{Path(__file__).stem}.BoundaryTest.test_claude_output_never_goes_through_step_env"
+        targets = (
+            f"{Path(__file__).stem}.BoundaryTest.test_claude_output_never_goes_through_step_env",
+            f"{Path(__file__).stem}.BoundaryTest.test_excluded_paths_never_go_through_step_env",
+        )
         limit = None
         if sys.platform.startswith("linux"):
             import resource
 
             def limit() -> None:
                 resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
-        for label, (text, code, message) in cases.items():
-            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
-                planted = Path(tmp) / "w.yml"
-                planted.write_text(text, encoding="utf-8")
-                try:
-                    run = subprocess.run([sys.executable, "-B", "-m", "unittest", target], cwd=HERE,  # nosec B603 - fixed argv
-                                         env={**os.environ, "CLAUDE_REVIEW_WORKFLOW": str(planted), "PYTHONIOENCODING": "utf-8"},
-                                         preexec_fn=limit, capture_output=True, text=True, encoding="utf-8", timeout=20)
-                except subprocess.TimeoutExpired:
-                    self.fail("the env check did not finish within 20 seconds")
-                out = run.stdout + run.stderr
-                self.assertEqual(run.returncode, code, "the env check ended with an unexpected result")
-                # unittest heads a crash "ERROR:" and a failed assertion "FAIL:".
-                self.assertTrue("ERROR: " not in out, "the env check crashed instead of failing with its own message")
-                if message:
-                    self.assertIn(message, out, "the env check failed without its fixed message")
+        for target in targets:
+            for label, (text, code, message) in cases.items():
+                with self.subTest(f"{target.rsplit('.', 1)[-1]}: {label}"), tempfile.TemporaryDirectory() as tmp:
+                    planted = Path(tmp) / "w.yml"
+                    planted.write_text(text, encoding="utf-8")
+                    try:
+                        run = subprocess.run([sys.executable, "-B", "-m", "unittest", target], cwd=HERE,  # nosec B603 - fixed argv
+                                             env={**os.environ, "CLAUDE_REVIEW_WORKFLOW": str(planted), "PYTHONIOENCODING": "utf-8"},
+                                             preexec_fn=limit, capture_output=True, text=True, encoding="utf-8", timeout=20)
+                    except subprocess.TimeoutExpired:
+                        self.fail("the env check did not finish within 20 seconds")
+                    out = run.stdout + run.stderr
+                    self.assertEqual(run.returncode, code, "the env check ended with an unexpected result")
+                    # unittest heads a crash "ERROR:" and a failed assertion "FAIL:".
+                    self.assertTrue("ERROR: " not in out, "the env check crashed instead of failing with its own message")
+                    if message:
+                        self.assertTrue("FAIL: " in out, "the env check did not record a unittest FAIL")
+                        self.assertIn(message, out, "the env check failed without its fixed message")
 
     def test_excluded_paths_never_go_through_step_env(self) -> None:
         # GitHub prints every step's env at the top of its log, so unscreened excluded path names must pass from
         # exclude to gate through a private temp file outside the checkout and Claude's context folder, never in env.
-        wf = self._workflow_doc()
-        steps = wf["jobs"]["review"]["steps"]
-        for step in steps:
-            env = step.get("env") or {}
-            self.assertTrue(all("steps.exclude.outputs" not in str(v) for v in env.values()),
-                            "a review step's env carries exclude's raw step output")
-        exclude = next(step for step in steps if step.get("id") == "exclude")
-        gate = next(step for step in steps if step.get("id") == "gate")
-        self.assertTrue("PATHS" not in (gate.get("env") or {}), "the gate step's env carries PATHS")
-        expected = "${{ runner.temp }}/claude-review-excluded.json"
-        self.assertEqual((exclude.get("env") or {}).get("PATHS_FILE"), expected, "exclude does not write PATHS_FILE")
-        self.assertEqual((gate.get("env") or {}).get("PATHS_FILE"), expected, "gate does not read PATHS_FILE")
+        # Failure messages are fixed text: an assertion never echoes the workflow's keys or values.
+        problem = _excluded_paths_env_error()
+        if problem is not None:
+            self.fail(problem)
 
     def test_both_jobs_remove_the_same_hidden_characters(self) -> None:
         # Reads the workflow only, so it runs on every system.
-        text = self._workflow_text()
-        defs = [line.strip() for line in text.splitlines() if line.strip().startswith("def unseen:")]
-        # Fixed messages: a mismatch must not print the two definitions.
-        self.assertTrue(len(defs) == 3, "the check step, the post step's publisher, and its screen must each define unseen once")
-        self.assertTrue(len(set(defs)) == 1, "the screens and the publisher must remove the same characters")
+        # Fixed messages: a mismatch must not print the two definitions, even under unittest --locals.
+        problem = _hidden_characters_error()
+        if problem is not None:
+            self.fail(problem)
 
     def _check_config(self, data: bytes | None) -> tuple[int, str]:
         """Run check_boundary.py --config in-process on a planted config (None: no file); return its exit code and output."""
@@ -709,47 +1115,13 @@ class BoundaryTest(unittest.TestCase):
     def test_the_exclusion_steps_come_before_the_session(self) -> None:
         # The excluded paths must leave the checkout, and a change that touches one must stop the job, before the
         # change is fetched or the session starts; a step that could run after a stop at the gate is refused too.
-        steps = _workflow()["jobs"]["review"]["steps"]
-        ids = [s.get("id") for s in steps]
-        self.assertTrue(ids.count("exclude") == 1 and ids.count("gate") == 1, "the review job has no single exclude and gate step")
-
-        def index(w: dict[str, Any], key: str) -> int:
-            return next(i for i, s in enumerate(w["jobs"]["review"]["steps"]) if key in (s.get("id"), s.get("name")))
-
-        def move(w: dict[str, Any], key: str, before: str) -> None:
-            st = w["jobs"]["review"]["steps"]
-            step = st.pop(index(w, key))
-            st.insert(index(w, before), step)
-
-        cases: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
-            "no exclude step": (lambda w: w["jobs"]["review"]["steps"].pop(index(w, "exclude")), "no single run step with id exclude"),
-            "no gate step": (lambda w: w["jobs"]["review"]["steps"].pop(index(w, "gate")), "no single run step with id gate"),
-            "two gate steps": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), copy.deepcopy(w["jobs"]["review"]["steps"][index(w, "gate")])), "no single run step with id gate"),
-            "two gate steps, other case": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), {"id": "GATE", "run": "true"}), "no single run step with id gate"),
-            "the exclude step before the checkout": (lambda w: move(w, "exclude", "Refuse debug logging"), "a checkout comes after the exclude step"),
-            "a second checkout after the exclude step": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), copy.deepcopy(_checkout(w))), "a checkout comes after the exclude step"),
-            "the gate before the exclude step": (lambda w: move(w, "gate", "exclude"), "the gate step comes before the exclude step"),
-            "the fetch before the gate": (lambda w: move(w, "Fetch the change", "gate"), "before the gate step"),
-            "the Claude step before the gate": (lambda w: move(w, "claude", "gate"), "before the gate step"),
-            "the fetch after the Claude step": (lambda w: move(w, "claude", "Fetch the change"), "fetched after the Claude step"),
-            "the gate may fail and go on": (lambda w: w["jobs"]["review"]["steps"][index(w, "gate")].__setitem__("continue-on-error", True), "sets if or continue-on-error"),
-            "the exclude step may fail and go on": (lambda w: w["jobs"]["review"]["steps"][index(w, "exclude")].__setitem__("continue-on-error", True), "sets if or continue-on-error"),
-            "a step between exclude and gate sets continue-on-error": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), {"run": "true", "continue-on-error": True}), "sets if or continue-on-error"),
-            "a step between exclude and gate sets if": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), {"run": "true", "if": "${{ always() }}"}), "sets if or continue-on-error"),
-            "the fetch runs after a stop": (lambda w: w["jobs"]["review"]["steps"][index(w, "Fetch the change")].__setitem__("if", "${{ always() }}"), "does not guard against steps.gate.outputs.excluded"),
-            "the prompt runs after a stop": (lambda w: w["jobs"]["review"]["steps"][index(w, "prompt")].__setitem__("if", "${{ !cancelled() }}"), "does not guard against steps.gate.outputs.excluded"),
-            "the fetch drops its gate guard": (lambda w: w["jobs"]["review"]["steps"][index(w, "Fetch the change")].pop("if", None), "does not guard against steps.gate.outputs.excluded"),
-            "the Claude step drops its gate guard": (lambda w: w["jobs"]["review"]["steps"][index(w, "claude")].pop("if", None), "does not guard against steps.gate.outputs.excluded"),
-            "the check step drops its gate guard": (lambda w: w["jobs"]["review"]["steps"][index(w, "check")].pop("if", None), "does not guard against steps.gate.outputs.excluded"),
-            "the check step may fail and go on": (lambda w: w["jobs"]["review"]["steps"][index(w, "check")].__setitem__("continue-on-error", True), "sets continue-on-error after the gate step"),
-        }
-        for label, (mutate, phrase) in cases.items():
+        results, err = _run_exclusion_order_checks(self._check_wf)
+        if err is not None:
+            self.fail(err)
+        for label, problem in results:
             with self.subTest(label):
-                wf = copy.deepcopy(_workflow())
-                mutate(wf)
-                code, messages = self._check_wf(wf)
-                self.assertEqual(code, 1, f"{label}: not refused")
-                self.assertTrue(any(phrase in m for m in messages), f"{label}: no message names the rule broken")
+                if problem is not None:
+                    self.fail(problem)
 
 
 @unittest.skipUnless(STEPS_RUN, STEPS_SKIP)
@@ -1337,16 +1709,11 @@ class CoverageTest(unittest.TestCase):
         self.assertIn("::error::", run.stdout + run.stderr)
 
     def test_debug_logging_stops_the_review_before_claude_starts(self) -> None:
-        steps = self.wf["jobs"]["review"]["steps"]
-        guard = next(i for i, s in enumerate(steps) if s.get("name") == "Refuse debug logging")
-        claude = next(i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("anthropics/claude-code-action"))
-        self.assertLess(guard, claude, "the debug guard must run before the Claude step")
-        script = _step(self.wf, "review", "Refuse debug logging")
         # The runner reads these settings with .NET's bool parser, which takes a padded " true " too, so the guard
         # counts any value but empty or "false" as on. Only fixed text is printed on failure, never the step's env.
-        settings = str((next(s for s in steps if s.get("name") == "Refuse debug logging").get("env") or {}).get("DEBUG_SETTINGS", ""))
-        for name in ("secrets.ACTIONS_RUNNER_DEBUG", "vars.ACTIONS_RUNNER_DEBUG", "secrets.ACTIONS_STEP_DEBUG", "vars.ACTIONS_STEP_DEBUG"):
-            self.assertTrue(f"({name} != '' && {name} != 'false')" in settings, f"the guard must count any {name} but empty or false as on")
+        script, err = _debug_guard_spec(self.wf)
+        if err is not None or script is None:
+            self.fail(err)
         for label, extra in {"a debug re-run": {"RUNNER_DEBUG": "1"}, "step debug for the action": {"ACTIONS_STEP_DEBUG": "true"},
                              "a debug secret or variable": {"DEBUG_SETTINGS": "true"}}.items():
             with self.subTest(label):
@@ -1812,7 +2179,7 @@ process.stdout.write(new cm.HtmlRenderer().render(new cm.Parser().parse(require(
     def test_the_screen_and_the_oracle_match_the_same_shapes(self) -> None:
         # The check step screens with grep and with jq, the gate screens excluded paths before setting its output, and
         # the post step screens again before each post; all four must use the pattern these tests prove.
-        self.assertEqual(WORKFLOW.read_text(encoding="utf-8").count(CREDENTIAL), 4, "the workflow's screen patterns differ from CREDENTIAL")
+        self.assertEqual(_workflow_text().count(CREDENTIAL), 4, "the workflow's screen patterns differ from CREDENTIAL")
 
     def test_text_hidden_by_invisible_characters_is_withheld(self) -> None:
         for label, text in INVISIBLE.items():
@@ -1919,8 +2286,9 @@ class ExclusionTest(unittest.TestCase):
             # GitHub Actions drops a failed job's outputs, so downstream jobs see an empty string.
             return ran
         ran["outputs"] = gate_out
-        fetch_step = next(s for s in self.wf["jobs"]["review"]["steps"] if s.get("name") == "Fetch the change")
-        cond = re.sub(r"\s+", " ", str(fetch_step.get("if", ""))).strip()
+        cond, err = _fetch_step_if(self.wf)
+        if err is not None or cond is None:
+            self.fail(err)
         if cond == "${{ success() && steps.gate.outputs.excluded == '' }}" and gate_out.get("excluded", "") != "":
             return ran
         ran["fetch"] = self._run(_step(self.wf, "review", "Fetch the change"),
