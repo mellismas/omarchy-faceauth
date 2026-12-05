@@ -2,20 +2,18 @@ name: Linux build and authentication fixtures
 
 on:
   pull_request:
-    types: [opened, reopened, ready_for_review, synchronize, labeled]
-  push:
-    branches: [main]
+    types: [ready_for_review]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# PR runs (Mike, 2026-11-07): a draft starts no hosted job. A PR runs when it
-# opens ready, is reopened, or is marked ready, and on every later push while it
-# is ready. Adding the `ci-final` label reruns it; other labels run nothing and
-# get their own group, so they cancel nothing. A newer run for the same PR
-# cancels the older one. Pushes to main and manual runs each get their own
-# group, so every main commit keeps its run.
+# PR runs (Mike, 2026-12-05, ci A): a draft starts no hosted job. A PR runs
+# once, when it is marked ready. Opening, reopening, new pushes, labels, and
+# pushes to main start nothing; rerun by hand with workflow_dispatch
+# (gh workflow run <this file> --ref <branch>). The concurrency group and job
+# conditions below still name labels and pushes from the earlier triggers;
+# those cases no longer occur.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}-${{ github.event.action == 'labeled' && github.event.label.name != 'ci-final' && github.run_id || 'ci' }}
   cancel-in-progress: true
