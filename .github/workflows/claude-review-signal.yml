@@ -10,7 +10,7 @@ run-name: Claude Review Signal for PR ${{ github.event.pull_request.number }}
 
 on:
   pull_request:
-    types: [opened, ready_for_review, reopened]
+    types: [ready_for_review]
     branches-ignore: [main]
 
 permissions: {}
