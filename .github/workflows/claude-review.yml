@@ -1,15 +1,16 @@
 # Automated PR review by Claude Opus, billed to the Claude subscription via
 # CLAUDE_CODE_OAUTH_TOKEN (generated with `claude setup-token`). Reviews once
-# when a PR into main opens, is reopened, or leaves draft. PRs that the
-# owner's account opens into any other branch are reviewed through Claude Review
-# Signal (claude-review-signal.yml) on the same events. The signal can't
-# fire when neither branch carries the signal file, or when the PR opens with
-# merge conflicts (GitHub runs no pull_request workflow then); fix the
-# branch, then close and reopen the PR. Pushes to an open PR are not
-# re-reviewed, and a review whose PR moved while it ran posts nothing and
-# fails. Review a new head, or any PR, on demand:
+# when a PR into main is marked ready (leaves draft); opening, reopening, and
+# pushing start nothing (Mike, 2026-12-05, ci A). PRs that the owner's
+# account opens into any other branch are reviewed through Claude Review
+# Signal (claude-review-signal.yml) on the same event. The signal can't fire
+# when neither branch carries the signal file, or when the PR has merge
+# conflicts (GitHub runs no pull_request workflow then). A PR opened ready, as
+# Dependabot's are, is never marked ready, so it isn't reviewed automatically.
+# A review whose PR moved while it ran posts nothing and fails. Review a new
+# head, or any PR, on demand:
 #   gh workflow run claude-review.yml -f pr=<number>
-# Every trigger reviews, even a head reviewed before (a ready or reopen
+# Every trigger reviews, even a head reviewed before (a ready
 # toggle): any workflow in the repo posts as github-actions[bot], so a
 # "this head was reviewed" marker in a comment could be forged by a branch
 # that adds a workflow, and skipping on it would let a PR dodge its review.
@@ -51,7 +52,7 @@ name: Claude Review
 # there; a dispatch, and the signal for PRs into other branches, still work.
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers]
-    types: [opened, ready_for_review, reopened]
+    types: [ready_for_review]
     branches: [main]
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [Claude Review Signal]
