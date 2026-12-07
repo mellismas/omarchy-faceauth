@@ -739,8 +739,42 @@ mod locality_tests {
         assert!(process_exited(&fd));
     }
 
-    /// This test process is local when the developer is at the machine and
-    /// remote over SSH; either way the answer must be the true one.
+    /// A process in the user's own manager (a desktop app, or a test run as a
+    /// `systemd-run --user` unit) takes its answer from the user's sessions:
+    /// local only while one of them is a local, seated user session. The
+    /// manager's own session (class "manager") has no seat and never counts.
+    #[test]
+    fn a_process_in_the_users_manager_is_local_only_with_a_seated_session() {
+        let mut t = Table::new();
+        t.add(500, 1, "kitty", 1000, SHELL);
+        assert!(matches!(
+            locality_inner(&t, 500, "mike"),
+            Ok(Locality::Local(None))
+        ));
+        // Only the manager's session and SSH logins, as when nobody is at
+        // the console.
+        t.sessions.insert("11", (Some(1000), false, "", "manager"));
+        t.sessions.insert("12", (Some(1000), true, "", "user"));
+        t.user_sessions = "11 7 12";
+        let why = remote(locality_inner(&t, 500, "mike"));
+        assert!(
+            why.contains("mike has no local session on a seat"),
+            "{}",
+            why
+        );
+        t.user_sessions = "";
+        let why = remote(locality_inner(&t, 500, "mike"));
+        assert!(
+            why.contains("mike has no local session on a seat"),
+            "{}",
+            why
+        );
+    }
+
+    /// This test process, read live from /proc and logind: remote over SSH.
+    /// Off SSH the true answer depends on the machine's sessions (a test run
+    /// from a user unit while nobody is at the console is rightly remote), so
+    /// those cases are pinned with a fixed table above instead.
     #[test]
     fn this_test_process_is_classified() {
         let me = std::env::var("USER").unwrap_or_else(|_| "root".into());
@@ -756,11 +790,6 @@ mod locality_tests {
                 matches!(r, Locality::Remote(_)),
                 "running over SSH should be remote"
             );
-        } else if std::path::Path::new("/run/systemd/seats/seat0").exists() {
-            match r {
-                Locality::Local(_) => {}
-                Locality::Remote(why) => panic!("a shell on the console should be local: {}", why),
-            }
         }
     }
 }
