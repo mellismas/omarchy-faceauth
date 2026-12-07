@@ -5,8 +5,9 @@
 # account opens into any other branch are reviewed through Claude Review
 # Signal (claude-review-signal.yml) on the same event. The signal can't fire
 # when neither branch carries the signal file, or when the PR has merge
-# conflicts (GitHub runs no pull_request workflow then). A PR opened ready, as
-# Dependabot's are, is never marked ready, so it isn't reviewed automatically.
+# conflicts (GitHub runs no pull_request workflow then). A PR opened ready
+# isn't reviewed automatically unless it goes back to draft and is marked
+# ready again (Dependabot's never are, and resolve skips them anyway).
 # A review whose PR moved while it ran posts nothing and fails. Review a new
 # head, or any PR, on demand:
 #   gh workflow run claude-review.yml -f pr=<number>
