@@ -769,12 +769,28 @@ mod locality_tests {
             "{}",
             why
         );
+        // Each of these fails exactly one of the three conditions, so each
+        // condition is checked on its own: remote, no seat, not a user session.
+        t.sessions.insert("13", (Some(1000), true, "seat0", "user"));
+        t.sessions.insert("14", (Some(1000), false, "", "user"));
+        t.sessions
+            .insert("15", (Some(1000), false, "seat0", "greeter"));
+        for id in ["13", "14", "15"] {
+            t.user_sessions = id;
+            let why = remote(locality_inner(&t, 500, "mike"));
+            assert!(
+                why.contains("mike has no local session on a seat"),
+                "session {}: {}",
+                id,
+                why
+            );
+        }
     }
 
-    /// This test process, read live from /proc and logind: remote over SSH.
-    /// Off SSH the true answer depends on the machine's sessions (a test run
-    /// from a user unit while nobody is at the console is rightly remote), so
-    /// those cases are pinned with a fixed table above instead.
+    /// This test process, read live: over SSH it must be remote. Off SSH the
+    /// true answer depends on the machine's sessions (a test run from a user
+    /// unit while nobody is at the console is rightly remote), so those cases
+    /// are pinned with fixed tables in this module instead.
     #[test]
     fn this_test_process_is_classified() {
         let me = std::env::var("USER").unwrap_or_else(|_| "root".into());
