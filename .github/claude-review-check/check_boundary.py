@@ -95,8 +95,8 @@ except ImportError:  # pragma: no cover - exercised only without PyYAML
     yaml = None  # type: ignore[assignment]
 
 TRIGGERS_SHA256 = "522a7ad662ed9cda3beae1de8bba47bf29dbb53d6df6801a961a2dcf6fbfe332"
-WORKFLOW_SHA256 = "0e5a6673418ba70094297c051783e3df476e2456e570def00621ccf79987cd2a"
-REVIEW_JOB_SHA256 = "360c90314af270f2818a3aef82389ac48b7a13f9308e26df01775b41f019d1c5"
+WORKFLOW_SHA256 = "bb23fbfaea0b7dfe1c33498a11d2224e5e721f129b6bdbf74f47cbc14a696a4a"
+REVIEW_JOB_SHA256 = "0b1e121a91148694bf69c373f31c175758ab249c5441d1194c629df7f2fb0c65"
 RESOLVE_JOB_SHA256 = "852ca34ea57374b3d57c032d5504ac7519c7c122e78eadde1c2339b97c72bb3c"
 SECRETS = re.compile(r"\bsecrets\b", re.IGNORECASE)
 WORKFLOW_TOKEN = re.compile(r"\bsecrets\s*\.\s*github_token\b", re.IGNORECASE)
@@ -105,7 +105,7 @@ WORKFLOW_TOKEN = re.compile(r"\bsecrets\s*\.\s*github_token\b", re.IGNORECASE)
 REVIEWED_ACTIONS = frozenset(
     {
         "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-        "anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67",
+        "anthropics/claude-code-action@8691f69327002595490e21392d8cf8d0308763df",
     }
 )
 READ_TOOLS = frozenset({"Read", "Grep", "Glob"})
@@ -120,7 +120,7 @@ RESOLVE_REF = "${{ needs.resolve.outputs.context }}"
 SINGLE_FLAGS = frozenset({"model", "effort", "permission-mode", "setting-sources", "tools", "json-schema"})
 LIST_FLAGS = frozenset({"allowedTools", "allowed-tools", "disallowedTools", "disallowed-tools"})
 BARE_FLAGS = frozenset({"strict-mcp-config"})
-# Flags the pinned action reads out of claude_args by exact name (base-action/src/parse-sdk-options.ts at acfe799, v1.0.286).
+# Flags the pinned action reads out of claude_args by exact name (base-action/src/parse-sdk-options.ts at 8691f69, v1.0.294).
 SEPARATE_WORD_FLAGS = frozenset({"model", "setting-sources", "allowedTools", "allowed-tools", "disallowedTools", "disallowed-tools"})
 ALLOW_RULE = re.compile(r"(Read|Grep|Glob)\((\./\*\*|/\$\{\{ runner\.temp \}\}/claude-review/\*\*)\)")
 # Paths every read tool must be denied: the process and device trees, the checkout's .git (the pinned action writes

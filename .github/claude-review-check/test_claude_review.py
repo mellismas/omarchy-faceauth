@@ -34,7 +34,7 @@ WORKFLOW = Path(os.environ.get("CLAUDE_REVIEW_WORKFLOW", ROOT / ".github" / "wor
 BEFORE_TWO_JOB = HERE / "fixtures" / "claude-review-before-two-job.yml"
 HEAD = "1" * 40
 BASE = "2" * 40
-SHA = "acfe7992852970efb4fee683d63d628e3e52df67"
+SHA = "8691f69327002595490e21392d8cf8d0308763df"
 CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 # The workflow's steps run on ubuntu-latest, so the tests that run them need a POSIX system as well as bash and jq.
 # Git Bash and a WinGet jq pass a bash-and-jq check on Windows, but the steps' environment and paths are POSIX, so
@@ -408,6 +408,7 @@ MUTATIONS: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
     "unpinned action": (lambda w: _claude(w).__setitem__("uses", "anthropics/claude-code-action@v1"), "not a reviewed revision"),
     "unreviewed action revision": (lambda w: _claude(w).__setitem__("uses", "anthropics/claude-code-action@" + "0" * 40), "not a reviewed revision"),
     "the previously reviewed revision": (lambda w: _claude(w).__setitem__("uses", "anthropics/claude-code-action@4d75e5f390ee76b2e09c1980ecc99ff3a2e088c8"), "not a reviewed revision"),
+    "the retired v1.0.286 pin": (lambda w: _claude(w).__setitem__("uses", "anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67"), "not a reviewed revision"),
     "checkout with no ref": (lambda w: _checkout(w)["with"].pop("ref"), "only ref this check can trust"),
     "checkout of github.sha": (lambda w: _checkout(w)["with"].__setitem__("ref", "${{ github.sha }}"), "only ref this check can trust"),
     "resolve step env changed": (lambda w: next(s for s in w["jobs"]["resolve"]["steps"] if s.get("id") == "pr")["env"].__setitem__("EXTRA", "x"), "reviewed two-job design"),
