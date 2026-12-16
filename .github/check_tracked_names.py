@@ -10,11 +10,14 @@ PROTECTED = {".gitleaks.toml", ".gitleaks.json", ".gitleaksignore", ".gitattribu
 def folded_name(name: str) -> str:
     """Return the caseless form of a file name, for comparison with PROTECTED.
 
+    Drop Unicode format characters to cover those ignored by HFS+, then
+    trim trailing ASCII dots and spaces for Win32 filename lookup.
     Canonical caseless comparison covers Kelvin K and long s. Keep combining
     marks (both forms of dotted I stay distinct) and Greek sigma distinct
     from ASCII s. Also guard dotless i, which uppercases to ASCII I, as a
     precaution for filesystems that compare uppercase names.
     """
+    name = "".join(c for c in name if unicodedata.category(c) != "Cf").rstrip(". ")
     folded = unicodedata.normalize("NFD", name).casefold()
     return unicodedata.normalize("NFD", folded).replace("\u0131", "i")
 
@@ -26,7 +29,7 @@ def main() -> int:
         return 2
     try:
         raw = subprocess.check_output(
-            ["git", "ls-files", "-z", "--full-name", "--", ":/"]
+            ["git", "ls-files", "-z", "--full-name", "--", ":/"], stderr=subprocess.PIPE
         )
     except (OSError, subprocess.CalledProcessError) as error:
         print(f"Cannot read tracked paths with git ls-files: {error}", file=sys.stderr)
