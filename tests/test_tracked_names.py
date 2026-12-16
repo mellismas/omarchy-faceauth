@@ -16,7 +16,7 @@ def run_check(directory: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-I", "-B", ROOT / CHECK],
         cwd=directory,
-        env=CLEAN_ENV,
+        env={**CLEAN_ENV, "GIT_CEILING_DIRECTORIES": str(directory.resolve().parent)},
         capture_output=True,
         text=True,
         check=False,
@@ -64,11 +64,36 @@ class TrackedNames(unittest.TestCase):
             (".gitleak\u017f.toml", ".gitleaks.toml"),
             (".g\u0131tattributes", ".gitattributes"),
         ):
-            with self.subTest(path=path):
-                result = check_index(b"README.md", path.encode())
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn(ascii(path), result.stderr)
-                self.assertIn(expected, result.stderr)
+            self.assert_rejected(path, expected)
+
+    def assert_rejected(self, path: str, expected: str) -> None:
+        with self.subTest(path=path):
+            result = check_index(b"README.md", path.encode())
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(ascii(path), result.stderr)
+            self.assertIn(expected, result.stderr)
+
+    def test_rejects_format_characters_and_win32_suffixes(self) -> None:
+        for prefix in ("", "sub/"):
+            for name, expected in (
+                ("\u200c.GITLEAKSIGNORE", ".gitleaksignore"),
+                (".gitattri\u200cbutes", ".gitattributes"),
+                (".git\u200dleaks.toml", ".gitleaks.toml"),
+                ("\ufeff.gitleaks.json", ".gitleaks.json"),
+                (".git\u202eattributes", ".gitattributes"),
+                (".gitattri\u200ebutes", ".gitattributes"),
+                (".git\u206aleaksignore", ".gitleaksignore"),
+                (".git\u200fleaks.json", ".gitleaks.json"),
+            ):
+                self.assert_rejected(prefix + name, expected)
+            for expected in (
+                ".gitleaksignore",
+                ".gitleaks.toml",
+                ".gitleaks.json",
+                ".gitattributes",
+            ):
+                for suffix in (".", " "):
+                    self.assert_rejected(prefix + expected.upper() + suffix, expected)
 
     def test_exact_and_distinct_names_pass(self) -> None:
         result = check_index(
@@ -88,6 +113,7 @@ class TrackedNames(unittest.TestCase):
     def test_invalid_lists_fail_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             unavailable = run_check(Path(tmp))
+        self.assertEqual(len(unavailable.stderr.splitlines()), 1, unavailable.stderr)
         for result, reason in (
             (unavailable, "git ls-files"),
             (check_index(), "empty"),
