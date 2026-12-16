@@ -1,11 +1,11 @@
 """Exercise the PR filename check against real Git indexes."""
 
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECK = ".github/check_tracked_names.py"
@@ -15,7 +15,11 @@ CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 def run_check(directory: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-I", "-B", ROOT / CHECK],
-        cwd=directory, env=CLEAN_ENV, capture_output=True, text=True, check=False,
+        cwd=directory,
+        env=CLEAN_ENV,
+        capture_output=True,
+        text=True,
+        check=False,
     )
 
 
@@ -25,8 +29,12 @@ def check_index(*paths: bytes) -> subprocess.CompletedProcess[str]:
 
         def git(*args: str, data: bytes = b"") -> bytes:
             return subprocess.run(
-                ["git", *args], cwd=root, env=CLEAN_ENV, input=data,
-                stdout=subprocess.PIPE, check=True,
+                ["git", *args],
+                cwd=root,
+                env=CLEAN_ENV,
+                input=data,
+                stdout=subprocess.PIPE,
+                check=True,
             ).stdout
 
         git("init", "-q")
@@ -40,8 +48,9 @@ def check_index(*paths: bytes) -> subprocess.CompletedProcess[str]:
 class TrackedNames(unittest.TestCase):
     def test_pr_job_checks_tracked_names(self) -> None:
         workflow = (ROOT / ".github/workflows/linux-fixtures.yml").read_text("utf-8")
+        command = f"runuser -u fixture -- /usr/bin/python3 -I -B {CHECK}"
         self.assertTrue(
-            any(line.strip().endswith(f" -I -B {CHECK}") for line in workflow.splitlines()),
+            any(line.strip() == command for line in workflow.splitlines()),
             "PR workflow has no tracked-name check to reject .GITLEAKSIGNORE",
         )
 
@@ -63,9 +72,15 @@ class TrackedNames(unittest.TestCase):
 
     def test_exact_and_distinct_names_pass(self) -> None:
         result = check_index(
-            b".gitleaks.toml", b".gitleaks.json", b".gitleaksignore", b".gitattributes",
-            b"sub/.gitleaksignore", b".Gitleaks.toml.example", b".GITLEAKSIGNORE/file",
-            ".G\u0130TATTRIBUTES".encode(), ".GI\u0307TATTRIBUTES".encode(),
+            b".gitleaks.toml",
+            b".gitleaks.json",
+            b".gitleaksignore",
+            b".gitattributes",
+            b"sub/.gitleaksignore",
+            b".Gitleaks.toml.example",
+            b".GITLEAKSIGNORE/file",
+            ".G\u0130TATTRIBUTES".encode(),
+            ".GI\u0307TATTRIBUTES".encode(),
             ".gitleak\u03c2.toml".encode(),
         )
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -43,6 +43,8 @@ jobs:
           CARGO_HOME: /tmp/fixture-cargo
         run: |
           chown -R fixture:fixture "$GITHUB_WORKSPACE"
+          runuser -u fixture -- /usr/bin/python3 -I -B .github/check_tracked_names.py
+          runuser -u fixture -- /usr/bin/python3 -I -B tests/test_tracked_names.py
           runuser -u fixture -- cargo build --locked --workspace --release
           runuser -u fixture -- cargo test --locked -p faceauth-daemon --lib server:: -- --nocapture
           runuser -u fixture -- cargo test --locked -p pam_faceauth --lib -- --nocapture
