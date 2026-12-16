@@ -8,15 +8,19 @@ PROTECTED = {".gitleaks.toml", ".gitleaks.json", ".gitleaksignore", ".gitattribu
 
 
 def folded_name(name: str) -> str:
-    # Canonical caseless comparison covers Kelvin K and long s. Keep combining
-    # marks (both forms of dotted I stay distinct) and Greek sigma distinct
-    # from ASCII s. Also guard dotless i, which uppercases to ASCII I, as a
-    # precaution for filesystems that compare uppercase names.
+    """Return the caseless form of a file name, for comparison with PROTECTED.
+
+    Canonical caseless comparison covers Kelvin K and long s. Keep combining
+    marks (both forms of dotted I stay distinct) and Greek sigma distinct
+    from ASCII s. Also guard dotless i, which uppercases to ASCII I, as a
+    precaution for filesystems that compare uppercase names.
+    """
     folded = unicodedata.normalize("NFD", name).casefold()
     return unicodedata.normalize("NFD", folded).replace("\u0131", "i")
 
 
 def main() -> int:
+    """Check every tracked path; return 0 if clean, 1 on a variant spelling, 2 on bad input."""
     if len(sys.argv) != 1:
         print("Usage: check_tracked_names.py (no arguments)", file=sys.stderr)
         return 2
