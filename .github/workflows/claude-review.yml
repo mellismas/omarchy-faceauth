@@ -113,6 +113,14 @@ jobs:
           RUN_TITLE: ${{ github.event.workflow_run.display_title }}
           RUN_PRS: ${{ toJSON(github.event.workflow_run.pull_requests) }}
         run: |
+          set -o pipefail
+          # Reject empty files, raw NUL (jq 1.7.1 accepts it after JSON),
+          # and invalid UTF-8 (jq silently replaces it with U+FFFD).
+          clean_json() {
+            [ -f "$1" ] && [ -s "$1" ] &&
+              LC_ALL=C tr -d '\000' < "$1" | cmp -s -- - "$1" &&
+              jq -jn --rawfile t "$1" '$t' 2>/dev/null | cmp -s -- - "$1"
+          }
           pr_file=$(mktemp)
           trap 'rm -f -- "$pr_file"' EXIT
           pr=""
@@ -125,6 +133,11 @@ jobs:
                 # Fetched on its own line through a file so an API error or raw
                 # NUL byte fails the run instead of reading as "not eligible".
                 gh api "repos/$GITHUB_REPOSITORY/pulls/$n" > "$pr_file"
+                if ! clean_json "$pr_file" ||
+                  ! jq -s -e 'length == 1 and (.[0] | type == "object")' "$pr_file" >/dev/null 2>&1; then
+                  echo "::error::The workflow run lookup did not return one PR object"
+                  exit 1
+                fi
                 ok=$(jq --arg repo "$GITHUB_REPOSITORY" '.state == "open" and (.draft | not) and .user.login == "mellismas" and .base.ref != "main" and .head.repo.full_name == $repo' "$pr_file")
                 if [ "$ok" = true ]; then pr="$n"; fi
               fi
@@ -148,6 +161,7 @@ jobs:
             # split by the shell (which drops surrounding spaces): two 40-hex
             # commits and a base branch name with no space or control character.
             if ! gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" > "$pr_file" ||
+              ! clean_json "$pr_file" ||
               ! jq -s -e 'length == 1 and (.[0] | type == "object"
                 and .state == "open"
                 and (.head.sha | type == "string" and test("\\A[0-9a-f]{40}\\z"))
@@ -276,6 +290,7 @@ jobs:
             # malformed 64 KiB file fails immediately in linear time. jq's
             # errors go to /dev/null: they can quote the file.
             if [ -L "$config" ] || ! [ -f "$config" ] || ! [ -s "$config" ] || [ "$(stat -c %s "$config")" -gt 65536 ] ||
+              ! LC_ALL=C tr -d '\000' < "$config" | cmp -s -- - "$config" ||
               ! jq -jn --rawfile t "$config" '$t | if startswith("\ufeff") then error("bom") else . end' 2>/dev/null | cmp -s - "$config"; then
               echo "$bad"
               exit 1
@@ -369,7 +384,12 @@ jobs:
             echo "::error::The excluded-path list is missing, so this review does not run"
             exit 1
           fi
-          count=$(jq -s -r 'if length == 1 and (.[0] | type == "array" and all(.[]; type == "string")) then .[0] | length else "bad" end' "$PATHS_FILE" 2>/dev/null || true)
+          count=bad
+          if [ -s "$PATHS_FILE" ] &&
+            LC_ALL=C tr -d '\000' < "$PATHS_FILE" 2>/dev/null | cmp -s -- - "$PATHS_FILE" 2>/dev/null &&
+            jq -jn --rawfile t "$PATHS_FILE" '$t' 2>/dev/null | cmp -s -- - "$PATHS_FILE" 2>/dev/null; then
+            count=$(jq -s -r 'if length == 1 and (.[0] | type == "array" and all(.[]; type == "string")) then .[0] | length else "bad" end' "$PATHS_FILE" 2>/dev/null || true)
+          fi
           if [ "$count" = 0 ]; then
             exit 0
           fi
@@ -392,6 +412,13 @@ jobs:
           CONTEXT_DIR: ${{ runner.temp }}/claude-review
         run: |
           set -euo pipefail
+          # Reject empty files, raw NUL (jq 1.7.1 accepts it after JSON),
+          # and invalid UTF-8 (jq silently replaces it with U+FFFD).
+          clean_json() {
+            [ -f "$1" ] && [ -s "$1" ] &&
+              LC_ALL=C tr -d '\000' < "$1" | cmp -s -- - "$1" &&
+              jq -jn --rawfile t "$1" '$t' 2>/dev/null | cmp -s -- - "$1"
+          }
           rm -rf "$CONTEXT_DIR"
           mkdir -p "$CONTEXT_DIR/head"
           notes="$CONTEXT_DIR/notes.txt"
@@ -402,7 +429,8 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" > "$api_tmp/pr.json"
           # Exactly one PR object, or nothing below can be trusted (an empty
           # answer would leave the gap check with no input and no marker).
-          if ! jq -s -e 'length == 1 and (.[0] | type == "object")' "$api_tmp/pr.json" >/dev/null; then
+          if ! clean_json "$api_tmp/pr.json" ||
+            ! jq -s -e 'length == 1 and (.[0] | type == "object")' "$api_tmp/pr.json" >/dev/null; then
             echo "::error::The pull request lookup did not return one PR object"
             exit 1
           fi
@@ -415,7 +443,8 @@ jobs:
           # Keep the file list and merge base from the same response. Validate
           # decoded strings in jq before Bash can drop NULs or trailing newlines.
           gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" > "$api_tmp/compare.json"
-          if ! jq -s -e 'length == 1 and (.[0] | type == "object" and (.files | type == "array") and all(.files[]; type == "object"))' "$api_tmp/compare.json" >/dev/null; then
+          if ! clean_json "$api_tmp/compare.json" ||
+            ! jq -s -e 'length == 1 and (.[0] | type == "object" and (.files | type == "array") and all(.files[]; type == "object"))' "$api_tmp/compare.json" >/dev/null; then
             echo "::error::The compare lookup did not return one compare object with a files list"
             exit 1
           fi
@@ -441,6 +470,7 @@ jobs:
             gh api "repos/$GITHUB_REPOSITORY/git/trees/$HEAD_SHA?recursive=1" > "$trees/head.json" &&
             jq -e 'all(.[]; .previous_filename == null or (.previous_filename | type == "string" and length > 0
               and (test("[\u0000-\u001f\u007f]") | not)))' "$CONTEXT_DIR/files.json" >/dev/null 2>&1 &&
+            clean_json "$trees/base.json" && clean_json "$trees/head.json" &&
             jq -e -s 'length == 2 and all(.[]; type == "object" and .truncated == false and (.tree | type == "array")
               and all(.tree[]; type == "object" and (.path | type == "string" and length > 0) and (.mode | type == "string" and test("\\A[0-7]{6}\\z"))))' "$trees/base.json" "$trees/head.json" >/dev/null 2>&1 &&
             # One file per line, so the check step can tell that the review
@@ -715,8 +745,21 @@ jobs:
           CLAUDE_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
           set -euo pipefail
+          clean_json() {
+            [ -f "$1" ] && [ -s "$1" ] &&
+              LC_ALL=C tr -d '\000' < "$1" 2>/dev/null | cmp -s -- - "$1" 2>/dev/null &&
+              jq -jn --rawfile t "$1" '$t' 2>/dev/null | cmp -s -- - "$1" 2>/dev/null
+          }
           if [ -z "$EXEC_FILE" ] || ! [ -s "$EXEC_FILE" ]; then
             echo "::error::No transcript, so the review can't show it read the change"
+            exit 1
+          fi
+          # Validate the same private copy used for the verdict, session checks, and read proof.
+          lists=$(mktemp -d)
+          trap 'rm -rf "$lists"' EXIT
+          exec_copy="$lists/exec.json"
+          if ! [ -f "$EXEC_FILE" ] || ! cp -- "$EXEC_FILE" "$exec_copy" 2>/dev/null || ! clean_json "$exec_copy"; then
+            echo "::error::Claude returned no valid review"
             exit 1
           fi
           # Claude's answer is read from the transcript, never passed in this
@@ -729,7 +772,7 @@ jobs:
           # below sends its errors to /dev/null: a jq error message quotes part
           # of the value it failed on, and that value isn't screened yet. Each
           # failure prints only this step's own fixed error line.
-          RESULT=$(jq -s -c 'if length == 1 and (.[0] | type == "array") then [.[0][] | select(type == "object" and .type == "result")] else [] end | if length == 1 and .[0].subtype == "success" and .[0].is_error == false then .[0].structured_output else null end' "$EXEC_FILE" 2>/dev/null || true)
+          RESULT=$(jq -s -c 'if length == 1 and (.[0] | type == "array") then [.[0][] | select(type == "object" and .type == "result")] else [] end | if length == 1 and .[0].subtype == "success" and .[0].is_error == false then .[0].structured_output else null end' "$exec_copy" 2>/dev/null || true)
           # The whole schema the session was given, checked here rather than
           # trusted: exactly its four fields and, in each finding, exactly its
           # six, each of the right type. A missing summary or field would
@@ -778,8 +821,6 @@ jobs:
           # permission mode with only the read tools and no MCP server. It
           # shows the whole change was returned to the session; it can't
           # prove the reading was careful.
-          lists=$(mktemp -d)
-          trap 'rm -rf "$lists"' EXIT
           (cd "$CONTEXT_DIR/head" && find . -type f -print | sed 's:^\./::' | LC_ALL=C sort) > "$lists/copies"
           # Each copy's text, keyed by its name under head/ (fetched content,
           # not the transcript). No copy name holds a line break: the fetch
@@ -813,7 +854,7 @@ jobs:
                     or ((.message.content | type == "array") and all(.message.content[]; type == "object"))))
                 and all(.[] | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use");
                   (.name | type == "string") and (.name as $n | $ok | index($n) != null))))
-          ' "$EXEC_FILE" >/dev/null 2>&1; then
+          ' "$exec_copy" >/dev/null 2>&1; then
             echo "::error::The review session did not stay in default permission mode with only Read, Grep, and Glob and no MCP server, so it is not accepted"
             exit 1
           fi
@@ -855,7 +896,7 @@ jobs:
                 | (.value | sub("^\ufeff"; "") | lines) as $want
                 | (any($reads[]; .raw == $p) or ($long_gap and ($want | length > 0) and all($want[]; length > 2000)))
                 and ($want | covers([$reads[] | select(.raw == $p) | .out] | seen)))
-          ' "$EXEC_FILE" >/dev/null 2>&1; then
+          ' "$exec_copy" >/dev/null 2>&1; then
             echo "::error::The review gave a verdict without its Reads returning all of pr.diff, every copy under head/ in full, and (when a mode changed) that file's line in files.json, so it is not accepted"
             exit 1
           fi
@@ -955,6 +996,13 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: |
           set -euo pipefail
+          # Reject empty files, raw NUL (jq 1.7.1 accepts it after JSON),
+          # and invalid UTF-8 (jq silently replaces it with U+FFFD).
+          clean_json() {
+            [ -f "$1" ] && [ -s "$1" ] &&
+              LC_ALL=C tr -d '\000' < "$1" | cmp -s -- - "$1" &&
+              jq -jn --rawfile t "$1" '$t' 2>/dev/null | cmp -s -- - "$1"
+          }
           work=$(mktemp -d)
           # After a newer push, a new base branch, or a new base commit this
           # verdict could describe a different diff, so nothing is posted.
@@ -976,6 +1024,7 @@ jobs:
             now="" state="" now_ref="" now_base=""
             rm -f -- "$work/pr.json"
             if ! gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" > "$work/pr.json" ||
+              ! clean_json "$work/pr.json" ||
               ! jq -s -e 'length == 1 and (.[0] | type == "object"
                 and (.head.sha | type == "string" and test("\\A[0-9a-f]{40}\\z"))
                 and (.base.sha | type == "string" and test("\\A[0-9a-f]{40}\\z"))
@@ -1271,7 +1320,14 @@ jobs:
           post_out="$work/summary-post.json"
           rm -f -- "$post_out"
           gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --input "$work/summary.json" > "$post_out" || post_rc=$?
-          id=$(jq -s -r 'if length == 1 and (.[0] | type == "object") and (.[0].id | type == "number" and . >= 1 and . == floor) then .[0].id else empty end' "$post_out" 2>/dev/null || true)
+          id=""
+          if clean_json "$post_out"; then
+            id=$(jq -s -r 'if length == 1 and (.[0] | type == "object") and (.[0].id | type == "number" and . >= 1 and . == floor) then .[0].id else empty end' "$post_out" 2>/dev/null || true)
+          fi
+          if ! [[ "$id" =~ ^[1-9][0-9]*$ ]]; then
+            id=""
+            post_rc=1
+          fi
           rc=0
           if [ "$post_rc" -eq 0 ]; then
             fresh || rc=$?
@@ -1287,7 +1343,8 @@ jobs:
             # way.
             if ! [[ "$id" =~ ^[1-9][0-9]*$ ]]; then
               rm -f -- "$work/comments.json"
-              if gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" > "$work/comments.json" 2>/dev/null; then
+              if gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" > "$work/comments.json" 2>/dev/null &&
+                clean_json "$work/comments.json"; then
                 id=$(jq -s -r --slurpfile summary "$work/summary.json" '
                   ($summary[0].body | gsub("\r\n"; "\n")) as $want
                   | [.[] | arrays[] | select(type == "object"

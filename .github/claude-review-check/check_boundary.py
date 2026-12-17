@@ -101,9 +101,9 @@ except ImportError:  # pragma: no cover - exercised only without PyYAML
     yaml = None  # type: ignore[assignment]
 
 TRIGGERS_SHA256 = "522a7ad662ed9cda3beae1de8bba47bf29dbb53d6df6801a961a2dcf6fbfe332"
-WORKFLOW_SHA256 = "e13d6ee1f74ceee68389949f4d7645876c8899474e55ad651dea0b898a3676d5"
-REVIEW_JOB_SHA256 = "000fa57c1de172a8727392d3b3464b9e2c2ffd612c5241b56602b3c02a492837"
-RESOLVE_JOB_SHA256 = "3791c8af046a4aea159ed0c12c43c9df4f61967507601aaf218bb1e51e10f620"
+WORKFLOW_SHA256 = "b9759d6415dd2cbf8d89734732db2011b24b41480366ab1bc9a5230237e4a2a9"
+REVIEW_JOB_SHA256 = "a2b6e943d9f1e6439886d56785121175ffd0a150184320f61794cba5d30cc57a"
+RESOLVE_JOB_SHA256 = "b2df4e9fe75557d43583bc4968ce87f22576433284db100b943d3b7289aa9c3b"
 SECRETS = re.compile(r"\bsecrets\b", re.IGNORECASE)
 WORKFLOW_TOKEN = re.compile(r"\bsecrets\s*\.\s*github_token\b", re.IGNORECASE)
 # The action revisions reviewed for this boundary. Bumping either means reviewing the new revision and adding

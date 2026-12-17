@@ -995,6 +995,7 @@ CONFIGS_REFUSED: dict[str, tuple[bytes, str]] = {
     "an empty file": (b"", "empty"),
     "only whitespace": (b" \n\t\n", "empty"),
     "not JSON": (b'{"version": 1, "excluded": [' + S59.encode(), "not valid JSON"),
+    "raw NUL after JSON": (CONFIG_OK + b"\x00", "not valid JSON"),
     "two documents": (CONFIG_OK + b"\n" + CONFIG_OK, "not valid JSON"),
     "over 64 KiB": (_cfg([_entry("docs/x")], pad=S59 * 4000), "larger than 64 KiB"),
 }
@@ -2754,12 +2755,14 @@ class CoverageTest(unittest.TestCase):
             ("before JSON", b"\x00" + good),
             ("inside a string", good.replace(b"someone", b"some\x00one")),
             ("after JSON", good + b"\x00"),
+            ("invalid UTF-8 inside a string", good.replace(b"someone", b"some\xffone")),
+            ("invalid UTF-8 after JSON", good + b"\xff"),
         ):
             with self.subTest(label):
                 lookup.write_bytes(raw)
                 run = self._run(_step(self.wf, "review", "Fetch the change"),
                                 self._env(GH_TOKEN="dummy", PR="7", HEAD_SHA=HEAD, BASE_SHA=BASE))
-                self.assertNotEqual(run.returncode, 0, "the fetch step accepted raw NUL bytes")
+                self.assertNotEqual(run.returncode, 0, "the fetch step accepted malformed PR JSON")
                 self.assertIn("did not return one PR object", run.stdout)
                 self.assertFalse((self.ctx / "pr.json").exists())
 
@@ -2802,12 +2805,40 @@ class CoverageTest(unittest.TestCase):
                 self.assertFalse(copy_path.exists())
                 self._assert_blocked("1 of the changed files were not in view")
 
-        with self.subTest("raw NUL"):
-            lookup.write_bytes(good.replace(b"modified", b"mod\x00ified"))
-            run = self._run(step, env)
-            self.assertNotEqual(run.returncode, 0, "the fetch step accepted raw NUL bytes")
-            self.assertFalse((self.ctx / "files.json").exists())
-            self.assertIn("did not return one compare object", run.stdout)
+        for label, raw in (
+            ("raw NUL", good.replace(b"modified", b"mod\x00ified")),
+            ("raw NUL after JSON", good + b"\x00"),
+            ("invalid UTF-8", good.replace(b"modified", b"mod\xffified")),
+        ):
+            with self.subTest(label):
+                lookup.write_bytes(raw)
+                run = self._run(step, env)
+                self.assertNotEqual(run.returncode, 0, "the fetch step accepted malformed compare JSON")
+                self.assertFalse((self.ctx / "files.json").exists())
+                self.assertIn("did not return one compare object", run.stdout)
+
+    def test_bad_tree_bytes_block_approval(self) -> None:
+        for side, sha in (("base", BASE), ("head", HEAD)):
+            self._fetch(changed_files=1, listed=1, run_step=False)
+            tree = self.stub / "trees" / f"{sha}.json"
+            # An unrelated path leaves every changed file's mode readable even if jq replaces bad bytes.
+            doc = json.loads(tree.read_bytes())
+            doc["tree"].append({"path": "café", "mode": "100644", "type": "blob"})
+            good = json.dumps(doc, ensure_ascii=False).encode()
+            for label, raw in (
+                ("valid UTF-8", good),
+                ("raw NUL after JSON", good + b"\x00"),
+                ("invalid UTF-8", good.replace("é".encode(), b"\xff")),
+            ):
+                with self.subTest(tree=side, case=label):
+                    tree.write_bytes(raw)
+                    run = self._run(_step(self.wf, "review", "Fetch the change"),
+                                    self._env(GH_TOKEN="dummy", PR="7", HEAD_SHA=HEAD, BASE_SHA=BASE))
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    if raw == good:
+                        self.assertEqual(self._check("APPROVE")["verdict"], "APPROVE")
+                    else:
+                        self._assert_blocked("The file modes of the change could not be read in full")
 
     def test_a_complete_list_keeps_the_approve(self) -> None:
         self._fetch(changed_files=4, listed=4)
@@ -3332,6 +3363,42 @@ class CoverageTest(unittest.TestCase):
                 self.assertIn("Claude returned no valid review", run.stdout + run.stderr)
         run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(self._transcript(base)), CLAUDE_TOKEN="dummy-claude-token"))
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_malformed_transcript_bytes_are_refused(self) -> None:
+        self._fetch(changed_files=1, listed=1)
+        approve = {"verdict": "APPROVE", "summary": "Looks fine.", "coverage": "Read everything.", "findings": []}
+        path = self._transcript(approve, read_files_json=True)
+        raw = path.read_bytes()
+        step = _step(self.wf, "review", "check")
+        env = self._env(EXEC_FILE=str(path), CLAUDE_TOKEN="dummy-claude-token")
+        output = Path(env["GITHUB_OUTPUT"])
+
+        # The replacement character itself is valid, as is a JSON escape for NUL.
+        summary = "café \x00 \ufffd"
+        path.write_bytes(raw.replace(b'"Looks fine."', json.dumps(summary, ensure_ascii=False).encode()))
+        run = self._run(step, env)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        result = json.loads(output.read_bytes().splitlines()[1])
+        self.assertEqual(result["verdict"], "APPROVE")
+        self.assertEqual(result["summary"], summary)
+
+        for label, data in (
+            ("trailing NUL", raw + b"\x00"),
+            ("NUL before another object", raw + b'\x00{"extra":"ignored"}'),
+            ("leading NUL", b"\x00" + raw),
+            ("NUL in summary", raw.replace(b"fine", b"fi\x00ne")),
+            ("invalid byte", raw.replace(b"fine", b"\xff")),
+            ("lone continuation", raw.replace(b"fine", b"\x80")),
+            ("overlong encoding", raw.replace(b"fine", b"\xc0\xaf")),
+            ("truncated sequence", raw.replace(b"fine", b"\xe2\x82")),
+            ("surrogate", raw.replace(b"fine", b"\xed\xa0\x80")),
+        ):
+            with self.subTest(label):
+                path.write_bytes(data)
+                run = self._run(step, env)
+                self.assertNotEqual(run.returncode, 0, "the check accepted malformed transcript bytes")
+                self.assertIn("Claude returned no valid review", run.stdout)
+                self.assertEqual(output.read_bytes(), b"")
 
     def test_a_malformed_transcript_never_reaches_the_log(self) -> None:
         # jq's error message quotes part of the value it failed on, and the transcript isn't screened yet, so the
@@ -3926,6 +3993,20 @@ process.stdout.write(new cm.HtmlRenderer().render(new cm.Parser().parse(require(
                      "pulls-exit", "pulls-exit.after-post", "pr.after-post.json"):
             (self.stub / name).unlink(missing_ok=True)
 
+    def test_verdict_post_without_valid_comment_id_triggers_recovery(self) -> None:
+        self._fetch(changed_files=1, listed=1)
+        compact = json.dumps({"verdict": "APPROVE", "summary": "Fine.", "coverage": "Read everything.", "findings": []})
+        for response in (b"{", b"{}", b'{"id": 0}', b'{"id": ""}', b'{"id": "abc"}', b'{"id": 1, "note": "bad\xffutf8"}'):
+            with self.subTest(response=response):
+                self._stub_reset()
+                (self.stub / "post-id-response").write_bytes(response)
+                post = self._post_compact(compact)
+                self.assertEqual(post.returncode, 1, post.stdout + post.stderr)
+                self.assertIn("had a verdict post that could not be confirmed", post.stdout)
+                shown = self._left_on_the_pr()
+                self.assertTrue(shown["1"].startswith(f"Claude review (Opus) at {HEAD}: not a verdict"))
+                self.assertTrue(all(": APPROVE" not in body for body in shown.values()))
+
     def test_a_verdict_posted_as_the_pr_moved_no_longer_reads_as_one(self) -> None:
         # Issue #70: the base commit moves while the verdict comment is posted, the head stays. The check after the post
         # fails the run, and the comment already on the PR, which said APPROVE, must say it is not a verdict. If GitHub
@@ -4029,6 +4110,8 @@ process.stdout.write(new cm.HtmlRenderer().render(new cm.Parser().parse(require(
         variants = {
             "raw NUL inside head.sha": good_bytes.replace(HEAD.encode("ascii"), HEAD[:20].encode("ascii") + b"\x00" + HEAD[20:].encode("ascii"), 1),
             "raw NUL before JSON": b"\x00" + good_bytes,
+            "raw NUL after JSON": good_bytes + b"\x00",
+            "invalid UTF-8": good_bytes.replace(b"someone", b"some\xffone"),
         }
         for when in ("before anything is posted", "after the verdict is posted"):
             for label, payload in variants.items():
@@ -4042,13 +4125,13 @@ process.stdout.write(new cm.HtmlRenderer().render(new cm.Parser().parse(require(
                         (self.stub / "pr.after-post.json").write_bytes(payload)
                     post = self._post_compact(compact)
                     out = post.stdout + post.stderr
-                    self.assertNotEqual(post.returncode, 0, "the run passed on PR JSON containing raw NUL bytes")
+                    self.assertNotEqual(post.returncode, 0, "the run passed on malformed PR JSON")
                     self.assertIn("could not be checked", out)
                     self.assertNotIn("moved", out)
                     shown = list(self._left_on_the_pr().values())
                     self.assertTrue(all(": APPROVE" not in body for body in shown), "an APPROVE verdict stayed on the PR")
                     if when == "before anything is posted":
-                        self.assertEqual(shown, [], "something was posted after a PR lookup containing raw NUL bytes")
+                        self.assertEqual(shown, [], "something was posted after a malformed PR lookup")
 
     def test_stale_approve_is_rewritten_even_when_summary_ends_with_token_prefix(self) -> None:
         # End-to-end check -> post: when coverage is empty/whitespace and summary ends with a short token prefix,
@@ -4418,10 +4501,10 @@ class ResolveTest(unittest.TestCase):
     _run = CoverageTest._run
     _fetch = CoverageTest._fetch
 
-    def _resolve(self) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+    def _resolve(self, event: str = "workflow_dispatch") -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
         run = self._run(_step(self.wf, "resolve", "pr"),
-                        self._env(GH_TOKEN="dummy", EVENT="workflow_dispatch", PR_INPUT="7", PR_TARGET="", RUN_TITLE="",
-                                  RUN_PRS="[]", GITHUB_SHA="5" * 40))
+                        self._env(GH_TOKEN="dummy", EVENT=event, PR_INPUT="7", PR_TARGET="",
+                                  RUN_TITLE="Claude Review Signal for PR 7", RUN_PRS='[{"number":7}]', GITHUB_SHA="5" * 40))
         lines = (self.tmp / "github_output").read_text(encoding="utf-8").splitlines()
         return run, dict(line.split("=", 1) for line in lines if "=" in line)
 
@@ -4489,14 +4572,17 @@ class ResolveTest(unittest.TestCase):
         variants = {
             "raw NUL inside head.sha": good_bytes.replace(HEAD.encode("ascii"), HEAD[:20].encode("ascii") + b"\x00" + HEAD[20:].encode("ascii"), 1),
             "raw NUL before JSON": b"\x00" + good_bytes,
+            "raw NUL after JSON": good_bytes + b"\x00",
+            "invalid UTF-8": good_bytes.replace(b"someone", b"some\xffone"),
         }
-        for label, payload in variants.items():
-            with self.subTest(label):
-                (self.stub / "pr.json").write_bytes(payload)
-                (self.stub / "pulls-exit").unlink(missing_ok=True)
-                run, out = self._resolve()
-                self.assertNotEqual(run.returncode, 0, f"{label}: PR JSON with raw NUL bytes was pinned")
-                self.assertEqual(out, {}, f"{label}: resolve emitted outputs on raw NUL bytes")
+        # This PR is ineligible for workflow_run, so only the first lookup can reject malformed bytes.
+        for event in ("workflow_dispatch", "workflow_run"):
+            for label, payload in variants.items():
+                with self.subTest(event=event, case=label):
+                    (self.stub / "pr.json").write_bytes(payload)
+                    run, out = self._resolve(event)
+                    self.assertNotEqual(run.returncode, 0, "resolve accepted malformed PR JSON")
+                    self.assertEqual(out, {}, "resolve emitted outputs on malformed PR JSON")
 
 
 # Files in the fixture base checkout, with made-up text; the config below excludes the first three.
@@ -4722,6 +4808,18 @@ class ExclusionTest(unittest.TestCase):
         (poison / "gh").chmod(0o755)
         run, out = self._gate(paths, PATH=f"{poison}:{self.tools}:/usr/bin:/bin")
         return run, out, marker.exists()
+
+    def test_gate_refuses_raw_nul_and_invalid_utf8_paths_file(self) -> None:
+        run, out = self._gate("[]")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertNotIn("excluded", out)
+        for data in (b"[]\x00", b'["a\xffb"]'):
+            with self.subTest(data=data):
+                self.paths_file.write_bytes(data)
+                run, out = self._gate()
+                self.assertNotEqual(run.returncode, 0, "the gate accepted malformed excluded-path bytes")
+                self.assertIn("The excluded-path list could not be read, so this review does not run", run.stdout)
+                self.assertNotIn("excluded", out)
 
     def test_with_any_excluded_path_every_change_goes_to_a_person(self) -> None:
         # No matching can catch every way excluded content can be changed and moved (#79's near-copies: re-encoded,
