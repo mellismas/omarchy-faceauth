@@ -583,6 +583,155 @@ def _same_dir(cur: Path, st: os.stat_result, cwd: Path, cwd_st: os.stat_result) 
         return False
 
 
+def _join_posix_target(parent: Path, target: str) -> Path | None:
+    """Resolve a POSIX symlink target against a verified symlink-free parent without lexical '..' collapse."""
+    if not target or "\x00" in target or (target.startswith("//") and not target.startswith("///")):
+        return None
+    segs = [s for s in target.split("/") if s and s != "."]
+    if target.startswith("/"):
+        return None if ".." in segs else Path("/", *segs)
+    lead_up = 0
+    while lead_up < len(segs) and segs[lead_up] == "..":
+        lead_up += 1
+    rest = segs[lead_up:]
+    if ".." in rest or lead_up >= len(parent.parts):
+        return None
+    return Path(*parent.parts[: len(parent.parts) - lead_up], *rest)
+
+
+def _resolve_posix_link_to_cwd(
+    cur: Path,
+    resolved_parent: Path,
+    cwd: Path,
+    hops: list[int],
+) -> Path | None:
+    """Resolve a POSIX symlink strictly toward a canonical ancestor of cwd without entering unrelated dirs."""
+    if hops[0] >= 40:
+        return None
+    visited: set[Path] = {cur, resolved_parent / cur.name}
+    hops[0] += 1
+    try:
+        target = os.readlink(cur)
+    except OSError:
+        return None
+    cand = _join_posix_target(resolved_parent, target)
+    if cand is None:
+        return None
+    while True:
+        if len(cand.parts) < len(cwd.parts) and cand.parts == cwd.parts[: len(cand.parts)]:
+            return cand
+        if hops[0] >= 40:
+            return None
+        next_cand: Path | None = None
+        base = Path("/")
+        for idx, seg in enumerate(cand.parts[1:]):
+            step = base / seg
+            on_cwd = len(step.parts) < len(cwd.parts) and step.parts == cwd.parts[: len(step.parts)]
+            on_parent = (
+                len(step.parts) <= len(resolved_parent.parts)
+                and step.parts == resolved_parent.parts[: len(step.parts)]
+            )
+            if on_cwd or (on_parent and idx < len(cand.parts) - 2):
+                base = step
+                continue
+            try:
+                st = os.lstat(step)
+            except OSError:
+                return None
+            if not stat.S_ISLNK(st.st_mode) or step in visited:
+                return None
+            visited.add(step)
+            hops[0] += 1
+            try:
+                sub_target = os.readlink(step)
+            except OSError:
+                return None
+            resolved_step = _join_posix_target(base, sub_target)
+            if resolved_step is None:
+                return None
+            next_cand = Path(*resolved_step.parts, *cand.parts[idx + 2 :])
+            break
+        if next_cand is None:
+            return None
+        cand = next_cand
+
+
+def _link_prefixes_cwd(
+    cur: Path,
+    resolved_parent: Path,
+    cwd: Path,
+    remaining_dirs: tuple[str, ...],
+    hops: list[int] | None = None,
+) -> Path | None:
+    """On POSIX, return cur's canonical target only if it sits strictly above cwd and any .git root."""
+    if os.name == "nt" or resolved_parent.parts[0] != "/" or cwd.parts[0] != "/":
+        return None
+    if not remaining_dirs or cwd.parts[-1] not in remaining_dirs:
+        return None
+    hop_count = [0] if hops is None else hops
+    cand = _resolve_posix_link_to_cwd(cur, resolved_parent, cwd, hop_count)
+    if cand is None:
+        return None
+    if not (
+        1 < len(cand.parts) < len(cwd.parts)
+        and cand != resolved_parent
+        and cand not in resolved_parent.parents
+        and cand.parts == cwd.parts[: len(cand.parts)]
+        and _chain_git_status(cand)[0] == "none"
+    ):
+        return None
+    if len(remaining_dirs) == 1 and (len(cwd.parts) - len(cand.parts) != 1 or remaining_dirs[0] != cwd.parts[-1]):
+        return None
+    return cand
+
+
+def _match_cwd_after_posix_link(
+    cur: Path,
+    resolved_parent: Path,
+    parts: tuple[str, ...],
+    link_index: int,
+    cwd: Path,
+    cwd_st: os.stat_result,
+) -> int:
+    """Walk canonical cwd-prefix directories after a POSIX symlink without calling os.lstat under cur."""
+    hops = [0]
+    phys = _link_prefixes_cwd(cur, resolved_parent, cwd, parts[link_index:-1], hops)
+    if phys is None:
+        return 0
+    for j, seg in enumerate(parts[link_index:-1], start=link_index + 1):
+        if _is_bad_part(seg):
+            return 0
+        expected = cwd.parts[len(phys.parts)]
+        if seg == expected:
+            next_phys = phys / seg
+            try:
+                st = os.lstat(next_phys)
+            except OSError:
+                return 0
+            if _is_link(next_phys, st) or not stat.S_ISDIR(st.st_mode):
+                return 0
+            if _same_dir(next_phys, st, cwd, cwd_st):
+                return j
+            if _git_entry_state(next_phys) != "none":
+                return 0
+            phys = next_phys
+            continue
+        if len(phys.parts) >= len(cwd.parts) - 1 or j >= len(parts) - 1 or cwd.parts[-1] not in parts[j:-1]:
+            return 0
+        cand_link = phys / seg
+        try:
+            st = os.lstat(cand_link)
+        except OSError:
+            return 0
+        if not _is_link(cand_link, st):
+            return 0
+        next_phys = _link_prefixes_cwd(cand_link, phys, cwd, parts[j:-1], hops)
+        if next_phys is None or len(next_phys.parts) <= len(phys.parts):
+            return 0
+        phys = next_phys
+    return 0
+
+
 def _find_cwd_ancestor(parts: tuple[str, ...], cwd: Path, cwd_st: os.stat_result) -> int:
     cur = Path(parts[0])
     for i, part in enumerate(parts[1:-1], start=2):
@@ -593,8 +742,10 @@ def _find_cwd_ancestor(parts: tuple[str, ...], cwd: Path, cwd_st: os.stat_result
             st = os.lstat(cur)
         except OSError:
             break
-        if not stat.S_ISDIR(st.st_mode) or _is_link(cur, st):
-            continue
+        if _is_link(cur, st):
+            return _match_cwd_after_posix_link(cur, cur.parent, parts, i, cwd, cwd_st)
+        if not stat.S_ISDIR(st.st_mode):
+            break
         if _same_dir(cur, st, cwd, cwd_st):
             return i
         if _git_entry_state(cur) != "none":
@@ -676,28 +827,46 @@ def _is_linked_worktree(worktree: Path) -> bool:
     return not _is_link(back[0], back_st) and stat.S_ISREG(back_st.st_mode) and _same_dir(back[0], back_st, worktree / ".git", first[1])
 
 
-def _chain_git_status(path: Path) -> str:
+def _chain_git_status(path: Path) -> tuple[str, Path | None, str]:
     chain = (path, *path.parents)
     for i, anc in enumerate(chain):
         state = _git_entry_state(anc)
         if state == "none":
             continue
-        if state != "dir" and any(_git_entry_state(up) != "none" for up in chain[i + 1 :]):
-            return "ancestor" if state == "file" and _is_linked_worktree(anc) else "refuse"
-        return "ancestor"
-    return "none"
+        outer = next((j for j in range(len(chain) - 1, i, -1) if _git_entry_state(chain[j]) != "none"), None)
+        if outer is not None and any(not _is_plain_dir(mid) for mid in chain[i:outer]):
+            continue
+        if state != "dir" and outer is not None:
+            return ("ancestor", anc, state) if state == "file" and _is_linked_worktree(anc) else ("refuse", None, state)
+        return "ancestor", anc, state
+    return "none", None, "none"
 
 
 def _anchor_from(start: Path, tail: tuple[str, ...]) -> tuple[Path | None, tuple[str, ...]]:
-    """Anchor at start if it or an ancestor holds/errors on .git, else look below it for a repository or worktree."""
+    """Anchor at start (or its repo ancestor) if an ancestor holds/errors on .git, else look below it."""
     try:
-        abs_start, real_start = Path(os.path.abspath(start)), Path(os.path.realpath(start))
+        abs_start = Path(os.path.abspath(start))
     except OSError:
         return start, tail
-    states = (_chain_git_status(abs_start), _chain_git_status(real_start) if real_start != abs_start else "none")
-    if "refuse" in states:
+    abs_state, abs_anc, abs_anc_state = _chain_git_status(abs_start)
+    if abs_state == "refuse":
         return None, ()
-    if "ancestor" in states or _git_entry_state(start) != "none":
+    if abs_state == "ancestor" and abs_anc is not None and not _is_plain_dir(abs_anc):
+        return Path(abs_start.anchor), abs_start.parts[1:] + tail
+    if abs_state == "ancestor" and abs_anc is not None and abs_anc != abs_start and abs_anc_state == "dir":
+        return abs_anc, abs_start.relative_to(abs_anc).parts + tail
+    try:
+        real_start = Path(os.path.realpath(start))
+    except OSError:
+        real_start = abs_start
+    real_state = _chain_git_status(real_start)[0] if real_start != abs_start else "none"
+    if real_state == "refuse":
+        return None, ()
+    if abs_state == "none" and real_state == "ancestor":
+        return Path(abs_start.anchor), abs_start.parts[1:] + tail
+    if abs_state == "ancestor" and abs_anc is not None and abs_anc != abs_start:
+        return abs_anc, abs_start.relative_to(abs_anc).parts + tail
+    if abs_state == "ancestor" or real_state == "ancestor" or _git_entry_state(start) != "none":
         return start, tail
     return _find_git_root_from(start, tail) or (start, tail)
 
@@ -716,10 +885,12 @@ def _check_rooted(path: Path, parts: tuple[str, ...]) -> tuple[Path | None, tupl
 
 # Anchor and walk design:
 # - Pick start: CWD (or drive CWD) for relative paths, or for rooted paths the deeper of a non-link CWD prefix and
-#   tempfile.gettempdir() (else the filesystem root). If start or any ancestor of abspath(start)/realpath(start) holds
-#   or can't lstat .git, anchor at start — refusing a nested non-dir .git unless verified as a linked worktree via its
-#   admin folder's commondir and gitdir stat back-pointer. Otherwise use the first plain repo or verified worktree below start.
-# - Folders below anchor refuse links/junctions and any .git; links above CWD, or at/above temp, are not walked.
+#   tempfile.gettempdir() (else the filesystem root). If start or an ancestor of abspath(start)/realpath(start) holds
+#   or can't lstat .git, anchor at that repo ancestor when abspath(start) sits strictly below it (so links strictly
+#   below repo root are still checked even when CWD preserves them) or at start — refusing a nested non-dir .git unless
+#   verified as a linked worktree via its admin folder's commondir and gitdir stat back-pointer. Otherwise use the first
+#   plain repo or verified worktree below start.
+# - Folders below anchor refuse links/junctions and any .git; links above repo root / CWD, or at/above temp, are not walked.
 def _check_root(path: Path) -> tuple[Path | None, tuple[str, ...]] | None:
     """Split path into (anchor, checked_parts) so every repo-controlled component is checked for links and nested .git."""
     parts = path.parts
@@ -886,9 +1057,25 @@ def _read_fd(fd: int, label: str, max_bytes: int | None, size_msg: str) -> tuple
     return raw, None
 
 
+def _is_windows_unc_or_device_path(raw: str) -> bool:
+    """True on Windows when raw starts with a UNC, Win32 device/pipe, or NT object-namespace prefix."""
+    if os.name != "nt":
+        return False
+    norm = raw.replace("/", "\\")
+    return norm.startswith("\\\\") or norm == "\\??" or norm.startswith("\\??\\")
+
+
+def _has_windows_non_drive_colon(raw: str) -> bool:
+    """True on Windows when raw holds a colon outside an optional ASCII drive-letter prefix (e.g. an ADS path)."""
+    if os.name != "nt":
+        return False
+    rest = raw[2:] if len(raw) >= 2 and raw[0].isascii() and raw[0].isalpha() and raw[1] == ":" else raw
+    return ":" in rest
+
+
 def _valid_fs_path(path: Path) -> bool:
     raw = os.fspath(path)
-    if "\x00" in raw:
+    if "\x00" in raw or _is_windows_unc_or_device_path(raw) or _has_windows_non_drive_colon(raw):
         return False
     try:
         os.fsencode(raw)
@@ -1228,7 +1415,7 @@ def _is_dir_spelling(raw: str) -> bool:
 
 def _check_cli_target(raw: str, is_config: bool) -> tuple[int, list[str]]:
     label = "the review config" if is_config else "the workflow"
-    if "\x00" in raw:
+    if "\x00" in raw or _is_windows_unc_or_device_path(raw):
         return 2, [f"{label} can't be read"]
     if _is_dir_spelling(raw):
         return 1, [f"{label} is not a plain file"]
