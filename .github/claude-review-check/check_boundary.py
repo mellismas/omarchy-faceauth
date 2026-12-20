@@ -18,10 +18,13 @@ bumping an action (REVIEWED_ACTIONS), means reviewing the change and updating th
 copy of the workflow must therefore be the reviewed file, apart from comments and formatting.
 
 PyYAML reads YAML 1.1 and GitHub reads YAML 1.2, which differ on some unquoted values (`off`, `yes`, `0b1`,
-`0777`, `1_000`, `1e3`, dates) and on what counts as a line break (NEL, LS, PS). An unquoted value the two read
-differently, a number with a leading zero, any explicit YAML tag (`!!bool`, `!!int`, `!!pairs`), or a NEL, LS,
-or PS character anywhere is exit 2, and the whole-workflow fingerprint takes the top-level keys as written, so
-the fingerprints don't rest on a reading where the two parsers are known to differ.
+`0777`, `1_000`, `1e3`, dates) and on what counts as a line break (NEL, LS, PS, and lone CR when a reader splits
+lines only at LF). An unquoted value the two read differently, a number with a leading zero, any explicit YAML tag
+(`!!bool`, `!!int`, `!!pairs`), a bare CR (not followed by LF), or a NEL, LS, or PS character anywhere is exit 2,
+and the whole-workflow fingerprint takes the top-level keys as written, so the fingerprints don't rest on a reading
+where the two parsers are known to differ. Both the workflow and `--config` are opened as raw bytes and must be
+plain regular files reached through no symlink, junction, reparse point, or nested `.git` entry in the checked path
+(exit 1 otherwise).
 
 A job holds the credential if anything in it names `secrets` in any form (a dotted or indexed name in any
 case, toJSON(secrets), `secrets: inherit`) apart from secrets.GITHUB_TOKEN, runs the Claude action, or can
@@ -61,10 +64,12 @@ holds a write permission therefore never holds the Claude credential, and the jo
 to the repository, give Claude a shell, or load commands from the checkout's settings.
 
 The credential job must also keep a repo's excluded paths from the session: a run step with id exclude, after
-every checkout, deletes them from the working tree, and a run step with id gate, after it and before the change
-is fetched or any Claude step runs, stops a change that touches one. Neither step (nor anything between them)
-may set if or continue-on-error, and every step after the gate must guard on steps.gate.outputs.excluded == ''
-with no continue-on-error so a stop at the gate skips them all while preserving jobs.review.outputs.excluded.
+every checkout, deletes them from the working tree, and a run step with id gate, after it and before the change is
+fetched or any Claude step runs, stops every change when the repo's config lists any excluded path, so a person
+reviews it (no matching can show a change keeps clear of excluded content under another name or encoding). Neither
+step (nor anything between them) may set if or continue-on-error, and every step after the gate must guard on
+steps.gate.outputs.excluded == '' with no continue-on-error so a stop at the gate skips them all while preserving
+jobs.review.outputs.excluded.
 
 --config validates a repo's .github/claude-review-config.json, the list of paths the review keeps from the
 session, by the rules the workflow applies to it (exit 0 valid, 1 invalid, 2 can't be read); see check_config.
@@ -86,6 +91,7 @@ import re
 import shlex
 import stat
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -95,9 +101,9 @@ except ImportError:  # pragma: no cover - exercised only without PyYAML
     yaml = None  # type: ignore[assignment]
 
 TRIGGERS_SHA256 = "522a7ad662ed9cda3beae1de8bba47bf29dbb53d6df6801a961a2dcf6fbfe332"
-WORKFLOW_SHA256 = "bb23fbfaea0b7dfe1c33498a11d2224e5e721f129b6bdbf74f47cbc14a696a4a"
-REVIEW_JOB_SHA256 = "0b1e121a91148694bf69c373f31c175758ab249c5441d1194c629df7f2fb0c65"
-RESOLVE_JOB_SHA256 = "852ca34ea57374b3d57c032d5504ac7519c7c122e78eadde1c2339b97c72bb3c"
+WORKFLOW_SHA256 = "b9759d6415dd2cbf8d89734732db2011b24b41480366ab1bc9a5230237e4a2a9"
+REVIEW_JOB_SHA256 = "a2b6e943d9f1e6439886d56785121175ffd0a150184320f61794cba5d30cc57a"
+RESOLVE_JOB_SHA256 = "b2df4e9fe75557d43583bc4968ce87f22576433284db100b943d3b7289aa9c3b"
 SECRETS = re.compile(r"\bsecrets\b", re.IGNORECASE)
 WORKFLOW_TOKEN = re.compile(r"\bsecrets\s*\.\s*github_token\b", re.IGNORECASE)
 # The action revisions reviewed for this boundary. Bumping either means reviewing the new revision and adding
@@ -105,7 +111,7 @@ WORKFLOW_TOKEN = re.compile(r"\bsecrets\s*\.\s*github_token\b", re.IGNORECASE)
 REVIEWED_ACTIONS = frozenset(
     {
         "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-        "anthropics/claude-code-action@8691f69327002595490e21392d8cf8d0308763df",
+        "anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23",
     }
 )
 READ_TOOLS = frozenset({"Read", "Grep", "Glob"})
@@ -120,7 +126,7 @@ RESOLVE_REF = "${{ needs.resolve.outputs.context }}"
 SINGLE_FLAGS = frozenset({"model", "effort", "permission-mode", "setting-sources", "tools", "json-schema"})
 LIST_FLAGS = frozenset({"allowedTools", "allowed-tools", "disallowedTools", "disallowed-tools"})
 BARE_FLAGS = frozenset({"strict-mcp-config"})
-# Flags the pinned action reads out of claude_args by exact name (base-action/src/parse-sdk-options.ts at 8691f69, v1.0.294).
+# Flags the pinned action reads out of claude_args by exact name (base-action/src/parse-sdk-options.ts at bbf0250, v1.0.298).
 SEPARATE_WORD_FLAGS = frozenset({"model", "setting-sources", "allowedTools", "allowed-tools", "disallowedTools", "disallowed-tools"})
 ALLOW_RULE = re.compile(r"(Read|Grep|Glob)\((\./\*\*|/\$\{\{ runner\.temp \}\}/claude-review/\*\*)\)")
 # Paths every read tool must be denied: the process and device trees, the checkout's .git (the pinned action writes
@@ -134,13 +140,28 @@ PROTECTED_PATHS = ("//proc", "//proc/**", "//sys", "//sys/**", "//dev", "//dev/*
 DENY_RULE = re.compile(r"(Read|Grep|Glob)(?:\(([^()\s,]+)\))?")
 _GLOB_CHARS = frozenset("*?[]{}!\\")
 # The review config (.github/claude-review-config.json). A path is plain: parts of letters, digits, '.', '_', and '-'
-# joined by '/', with an optional trailing '/' for a folder (both forms protect the path and anything under it). That
-# leaves out wildcards, backslashes, spaces, control and format characters, and anything outside ASCII, so a path also
-# shows as written in the post job's comment.
+# joined by '/', with an optional trailing '/' for a folder (both forms name the path and anything under it). That
+# leaves out wildcards, backslashes, spaces, control and format characters, and anything outside ASCII, so the exclude
+# step can walk and remove each path unambiguously (no path name ever leaves the review job or reaches a comment).
 CONFIG_PATH = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*/?")
 CONFIG_WHY = ("licensed", "capture", "generated")
 CONFIG_MAX_ENTRIES = 64
 CONFIG_MAX_BYTES = 65536
+_SYMLINK_ERRNOS = frozenset(
+    err for name in ("ELOOP", "EMLINK", "EFTYPE") if (err := getattr(errno, name, None)) is not None
+)
+_NON_PLAIN_ERRNOS = frozenset(
+    err for name in ("EISDIR", "ENXIO", "EOPNOTSUPP") if (err := getattr(errno, name, None)) is not None
+)
+_USE_DIR_FD = (
+    os.name == "posix"
+    and os.open in getattr(os, "supports_dir_fd", set())
+    and os.lstat in getattr(os, "supports_dir_fd", set())
+)
+_LEAF_FLAGS = (
+    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+)
+_LONE_CR = re.compile(r"\r(?!\n)")
 
 
 class Malformed(Exception):
@@ -430,9 +451,9 @@ def _deny_list(seen: dict[str, list[str]], where: str, problems: list[str]) -> N
 
 
 def _exclusion_order(steps: list[dict[str, Any]], where: str, problems: list[str]) -> None:
-    """The excluded paths leave the checkout (step exclude), and a change that touches one stops the review (step
-    gate), before the change is fetched or the session starts; every step after the gate must guard on
-    steps.gate.outputs.excluded == '' so a stop at the gate skips them all while keeping job outputs intact."""
+    """The excluded paths leave the checkout (step exclude), and any repo whose config lists an excluded path routes
+    every PR to a person (step gate), before the change is fetched or the session starts; every step after the gate
+    must guard on steps.gate.outputs.excluded == '' so a stop at the gate skips them all while keeping job outputs intact."""
     def by_id(key: str) -> list[int]:
         low = key.lower()
         return [i for i, s in enumerate(steps) if isinstance(s.get("id"), str) and s["id"].lower() == low]
@@ -444,7 +465,7 @@ def _exclusion_order(steps: list[dict[str, Any]], where: str, problems: list[str
     if len(exclude) != 1 or "run" not in steps[exclude[0]] or "uses" in steps[exclude[0]]:
         problems.append(f"{where}: has no single run step with id exclude, which deletes the excluded paths before the session")
     if len(gate) != 1 or "run" not in steps[gate[0]] or "uses" in steps[gate[0]]:
-        problems.append(f"{where}: has no single run step with id gate, which stops a change that touches an excluded path before the session")
+        problems.append(f"{where}: has no single run step with id gate, which routes repos with excluded paths to a person before the session")
     if (
         len(exclude) != 1 or "run" not in steps[exclude[0]] or "uses" in steps[exclude[0]]
         or len(gate) != 1 or "run" not in steps[gate[0]] or "uses" in steps[gate[0]]
@@ -486,44 +507,430 @@ def _refuse_constant(_: str) -> Any:
     raise ValueError("not JSON")  # NaN and Infinity, which Python reads and JSON doesn't define
 
 
-def check_config(path: Path) -> tuple[int, list[str]]:
-    """Validate a review config, as the workflow's exclude step does: exit 0 valid, 1 invalid, 2 can't be read.
-    Messages name the rule broken and the entry's number, never a value from the file."""
+def _is_link(path: Path, st: os.stat_result) -> bool:
+    """True when st or path is a symlink, junction, or Windows reparse point (checked by type, never by name)."""
+    isjunction = getattr(os.path, "isjunction", None)
+    return bool(
+        stat.S_ISLNK(st.st_mode)
+        or (getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+        or (isjunction is not None and isjunction(path))
+    )
+
+
+def _is_bad_part(part: str) -> bool:
+    return part == ".." or (os.name == "nt" and ":" in part)
+
+
+def _git_entry_state(directory: Path) -> str:
+    """Return 'dir' or 'file' for a non-link .git entry, 'none' if absent, 'non_plain' for a link/special, or 'error'."""
+    git_path = directory / ".git"
+    try:
+        git_st = os.lstat(git_path)
+    except OSError as err:
+        return "none" if err.errno in (errno.ENOENT, errno.ENOTDIR) else "error"
+    if _is_link(git_path, git_st):
+        return "non_plain"
+    return "dir" if stat.S_ISDIR(git_st.st_mode) else "file" if stat.S_ISREG(git_st.st_mode) else "non_plain"
+
+
+def _find_git_root_from(start: Path, tail: tuple[str, ...]) -> tuple[Path, tuple[str, ...]] | None:
+    """Stop at the first .git below start. Accept a plain .git directory or a verified linked worktree."""
+    cur = start
+    for i, part in enumerate(tail[:-1]):
+        if _is_bad_part(part):
+            break
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            break
+        if _is_link(cur, st) or not stat.S_ISDIR(st.st_mode):
+            break
+        state = _git_entry_state(cur)
+        if state == "dir" or (state == "file" and _is_linked_worktree(cur)):
+            return cur, tail[i + 1 :]
+        if state != "none":
+            break
+    return None
+
+
+def _prefix_match_len(parts: tuple[str, ...], anchor_parts: tuple[str, ...]) -> int:
+    """Length of a non-root anchor_parts prefix strictly above parts (with no '..'), else 0."""
+    n = len(anchor_parts)
+    if n <= 1 or n >= len(parts) or ".." in anchor_parts:
+        return 0
+    if os.name == "nt":
+        match = tuple(p.casefold() for p in parts[:n]) == tuple(p.casefold() for p in anchor_parts)
+    else:
+        match = parts[:n] == anchor_parts
+    return n if match else 0
+
+
+def _is_plain_dir(path: Path) -> bool:
     try:
         st = os.lstat(path)
     except OSError:
-        return 2, ["the review config can't be read"]
-    if stat.S_ISLNK(st.st_mode):
-        return 1, ["the review config is a symlink, not a plain file"]
-    if not stat.S_ISREG(st.st_mode):
-        return 1, ["the review config is not a plain file"]
-    if st.st_size > CONFIG_MAX_BYTES:
-        return 1, ["the review config is larger than 64 KiB"]
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        return False
+    return stat.S_ISDIR(st.st_mode) and not _is_link(path, st)
+
+
+def _same_dir(cur: Path, st: os.stat_result, cwd: Path, cwd_st: os.stat_result) -> bool:
+    if st.st_ino and cwd_st.st_ino:
+        return (st.st_dev, st.st_ino) == (cwd_st.st_dev, cwd_st.st_ino)
     try:
-        fd = os.open(path, flags)
+        return os.path.samefile(cur, cwd)
+    except OSError:
+        return False
+
+
+def _find_cwd_ancestor(parts: tuple[str, ...], cwd: Path, cwd_st: os.stat_result) -> int:
+    cur = Path(parts[0])
+    for i, part in enumerate(parts[1:-1], start=2):
+        if _is_bad_part(part):
+            break
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            break
+        if not stat.S_ISDIR(st.st_mode) or _is_link(cur, st):
+            continue
+        if _same_dir(cur, st, cwd, cwd_st):
+            return i
+        if _git_entry_state(cur) != "none":
+            break
+    return 0
+
+
+def _cwd_match_len(parts: tuple[str, ...]) -> int:
+    """Length of the outermost non-root, non-link prefix strictly above parts matching CWD, else 0."""
+    try:
+        cwd = Path.cwd()
+        cwd_st = os.stat(cwd)
+    except OSError:
+        return 0
+    if len(cwd.parts) <= 1:
+        return 0
+    lex = _prefix_match_len(parts, cwd.parts)
+    if lex:
+        return lex if _is_plain_dir(Path(*parts[:lex])) else 0
+    return _find_cwd_ancestor(parts, cwd, cwd_st)
+
+
+def _temp_match_len(parts: tuple[str, ...]) -> int:
+    try:
+        return _prefix_match_len(parts, Path(tempfile.gettempdir()).parts)
+    except OSError:
+        return 0
+
+
+def _resolve_git_path(base: Path, raw: str) -> Path | None:
+    target = Path(raw)
+    if os.name == "nt" and (bool(target.drive) != bool(target.root) or target.drive.startswith("\\\\") or ":" in raw[len(target.drive) :]):
+        return None
+    if not target.is_absolute():
+        try:
+            target = Path(os.path.realpath(base)) / target
+        except OSError:
+            return None
+    return target if _valid_fs_path(target) else None
+
+
+def _parse_git_target(base: Path, raw: bytes | None, prefix: str) -> Path | None:
+    line = b"" if raw is None else raw[:-2] if raw.endswith(b"\r\n") else raw.removesuffix(b"\n")
+    if not line or set(line) & {0, 10, 13}:
+        return None
+    try:
+        text = os.fsdecode(line)
+    except UnicodeError:
+        return None
+    return _resolve_git_path(base, rest) if text.startswith(prefix) and (rest := text[len(prefix) :]) else None
+
+
+def _read_git_target(base: Path, name: str, prefix: str = "", want_dir: bool = False) -> tuple[Path, os.stat_result] | None:
+    fd, _ = _open_leaf_path(base, name, "", 4096, "") if _valid_fs_path(base / name) else (None, None)
+    if fd is None:
+        return None
+    try:
+        fst = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        return None
+    raw, _ = _read_fd(fd, "", 4096, "")
+    target = _parse_git_target(base, raw, prefix)
+    return (target, fst) if target is not None and (not want_dir or _is_plain_dir(target)) else None
+
+
+def _is_linked_worktree(worktree: Path) -> bool:
+    """True only when worktree/.git names an admin dir holding commondir and a gitdir back-pointer to worktree/.git."""
+    first = _read_git_target(worktree, ".git", "gitdir: ", want_dir=True)
+    if first is None or _read_git_target(first[0], "commondir", want_dir=True) is None:
+        return False
+    back = _read_git_target(first[0], "gitdir")
+    if back is None:
+        return False
+    try:
+        back_st = os.lstat(back[0])
+    except OSError:
+        return False
+    return not _is_link(back[0], back_st) and stat.S_ISREG(back_st.st_mode) and _same_dir(back[0], back_st, worktree / ".git", first[1])
+
+
+def _chain_git_status(path: Path) -> str:
+    chain = (path, *path.parents)
+    for i, anc in enumerate(chain):
+        state = _git_entry_state(anc)
+        if state == "none":
+            continue
+        if state != "dir" and any(_git_entry_state(up) != "none" for up in chain[i + 1 :]):
+            return "ancestor" if state == "file" and _is_linked_worktree(anc) else "refuse"
+        return "ancestor"
+    return "none"
+
+
+def _anchor_from(start: Path, tail: tuple[str, ...]) -> tuple[Path | None, tuple[str, ...]]:
+    """Anchor at start if it or an ancestor holds/errors on .git, else look below it for a repository or worktree."""
+    try:
+        abs_start, real_start = Path(os.path.abspath(start)), Path(os.path.realpath(start))
+    except OSError:
+        return start, tail
+    states = (_chain_git_status(abs_start), _chain_git_status(real_start) if real_start != abs_start else "none")
+    if "refuse" in states:
+        return None, ()
+    if "ancestor" in states or _git_entry_state(start) != "none":
+        return start, tail
+    return _find_git_root_from(start, tail) or (start, tail)
+
+
+def _check_rooted(path: Path, parts: tuple[str, ...]) -> tuple[Path | None, tuple[str, ...]]:
+    cwd_len = _cwd_match_len(parts)
+    tmp_len = _temp_match_len(parts)
+    if cwd_len and cwd_len >= tmp_len:
+        start, tail = Path(*parts[:cwd_len]), parts[cwd_len:]
+    elif tmp_len:
+        start, tail = Path(*parts[:tmp_len]), parts[tmp_len:]
+    else:
+        start, tail = Path(path.anchor), parts[1:]
+    return _anchor_from(start, tail)
+
+
+# Anchor and walk design:
+# - Pick start: CWD (or drive CWD) for relative paths, or for rooted paths the deeper of a non-link CWD prefix and
+#   tempfile.gettempdir() (else the filesystem root). If start or any ancestor of abspath(start)/realpath(start) holds
+#   or can't lstat .git, anchor at start — refusing a nested non-dir .git unless verified as a linked worktree via its
+#   admin folder's commondir and gitdir stat back-pointer. Otherwise use the first plain repo or verified worktree below start.
+# - Folders below anchor refuse links/junctions and any .git; links above CWD, or at/above temp, are not walked.
+def _check_root(path: Path) -> tuple[Path | None, tuple[str, ...]] | None:
+    """Split path into (anchor, checked_parts) so every repo-controlled component is checked for links and nested .git."""
+    parts = path.parts
+    if not parts:
+        return None
+    if not path.root:
+        if path.drive:
+            return _anchor_from(Path(path.drive), parts[1:]) if len(parts) > 1 else None
+        return _anchor_from(Path("."), parts)
+    if len(parts) <= 1:
+        return None
+    return _check_rooted(path, parts)
+
+
+def _verify_fd(fd: int, expected: os.stat_result | None, label: str, max_bytes: int | None, size_msg: str) -> tuple[int | None, tuple[int, list[str]] | None]:
+    try:
+        fst = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        return None, (2, [f"{label} can't be read"])
+    if not stat.S_ISREG(fst.st_mode):
+        os.close(fd)
+        return None, (1, [f"{label} is not a plain file"])
+    if expected is not None and expected.st_ino and (fst.st_dev, fst.st_ino) != (expected.st_dev, expected.st_ino):
+        os.close(fd)
+        return None, (1, [f"{label} changed while being opened"])
+    if max_bytes is not None and fst.st_size > max_bytes:
+        os.close(fd)
+        return None, (1, [size_msg])
+    return fd, None
+
+
+def _check_no_nested_git(target: Path | str, label: str, dir_fd: int | None = None) -> tuple[int, list[str]] | None:
+    try:
+        os.lstat(target, dir_fd=dir_fd)
     except OSError as err:
-        if err.errno == errno.ELOOP:
-            return 1, ["the review config is a symlink, not a plain file"]
-        return 2, ["the review config can't be read"]
+        return None if err.errno in (errno.ENOENT, errno.ENOTDIR) else (2, [f"{label} can't be read"])
+    return 1, [f"a git repository or submodule is on the way to {label}, not a plain folder"]
+
+
+def _step_dir_posix(dir_fd: int, part: str, step_flags: int, label: str) -> tuple[int | None, tuple[int, list[str]] | None]:
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return 1, ["the review config is not a plain file"]
-        chunks: list[bytes] = []
-        total = 0
-        while total <= CONFIG_MAX_BYTES:
-            chunk = os.read(fd, CONFIG_MAX_BYTES + 1 - total)
+        st = os.lstat(part, dir_fd=dir_fd)
+    except OSError:
+        return None, (2, [f"{label} can't be read"])
+    if stat.S_ISLNK(st.st_mode):
+        return None, (1, [f"a link is on the way to {label}, not a plain folder"])
+    if not stat.S_ISDIR(st.st_mode):
+        return None, (1, [f"a path component on the way to {label} is not a plain folder"])
+    try:
+        next_fd = os.open(part, step_flags, dir_fd=dir_fd)
+    except OSError as err:
+        if err.errno in _SYMLINK_ERRNOS:
+            return None, (1, [f"a link is on the way to {label}, not a plain folder"])
+        if err.errno == errno.ENOTDIR:
+            return None, (1, [f"a path component on the way to {label} is not a plain folder"])
+        return None, (2, [f"{label} can't be read"])
+    git_err = _check_no_nested_git(".git", label, dir_fd=next_fd)
+    if git_err is not None:
+        os.close(next_fd)
+        return None, git_err
+    return next_fd, None
+
+
+def _walk_dir_posix(anchor: Path, parents: tuple[str, ...], label: str) -> tuple[int | None, tuple[int, list[str]] | None]:
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        dir_fd = os.open(anchor, dir_flags)
+    except OSError as err:
+        if err.errno == errno.ENOTDIR:
+            return None, (1, [f"a path component on the way to {label} is not a plain folder"])
+        return None, (2, [f"{label} can't be read"])
+    step_flags = dir_flags | getattr(os, "O_NOFOLLOW", 0)
+    for part in parents:
+        try:
+            next_fd, err = _step_dir_posix(dir_fd, part, step_flags, label)
+        finally:
+            os.close(dir_fd)
+        if next_fd is None:
+            return None, err
+        dir_fd = next_fd
+    return dir_fd, None
+
+
+def _open_leaf_posix(dir_fd: int, leaf: str, label: str, max_bytes: int | None, size_msg: str) -> tuple[int | None, tuple[int, list[str]] | None]:
+    try:
+        st = os.lstat(leaf, dir_fd=dir_fd)
+    except OSError:
+        return None, (2, [f"{label} can't be read"])
+    if stat.S_ISLNK(st.st_mode):
+        return None, (1, [f"{label} is a symlink, not a plain file"])
+    if not stat.S_ISREG(st.st_mode):
+        return None, (1, [f"{label} is not a plain file"])
+    try:
+        fd = os.open(leaf, _LEAF_FLAGS, dir_fd=dir_fd)
+    except OSError as err:
+        if err.errno in _SYMLINK_ERRNOS:
+            return None, (1, [f"{label} is a symlink, not a plain file"])
+        if err.errno in _NON_PLAIN_ERRNOS:
+            return None, (1, [f"{label} is not a plain file"])
+        return None, (2, [f"{label} can't be read"])
+    return _verify_fd(fd, None, label, max_bytes, size_msg)
+
+
+def _walk_dir_path(anchor: Path, parents: tuple[str, ...], label: str) -> tuple[Path | None, tuple[int, list[str]] | None]:
+    cur = anchor
+    for part in parents:
+        if os.name == "nt" and ":" in part:
+            return None, (1, [f"a path component on the way to {label} is not a plain folder"])
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return None, (2, [f"{label} can't be read"])
+        if _is_link(cur, st):
+            return None, (1, [f"a link is on the way to {label}, not a plain folder"])
+        if not stat.S_ISDIR(st.st_mode):
+            return None, (1, [f"a path component on the way to {label} is not a plain folder"])
+        git_err = _check_no_nested_git(cur / ".git", label)
+        if git_err is not None:
+            return None, git_err
+    return cur, None
+
+
+def _open_leaf_path(parent: Path, leaf: str, label: str, max_bytes: int | None, size_msg: str) -> tuple[int | None, tuple[int, list[str]] | None]:
+    if os.name == "nt" and ":" in leaf:
+        return None, (1, [f"{label} is not a plain file"])
+    target = parent / leaf
+    try:
+        st = os.lstat(target)
+    except OSError:
+        return None, (2, [f"{label} can't be read"])
+    if _is_link(target, st):
+        return None, (1, [f"{label} is a symlink, not a plain file"])
+    if not stat.S_ISREG(st.st_mode):
+        return None, (1, [f"{label} is not a plain file"])
+    try:
+        fd = os.open(target, _LEAF_FLAGS)
+    except OSError as err:
+        if err.errno in _SYMLINK_ERRNOS:
+            return None, (1, [f"{label} is a symlink, not a plain file"])
+        return None, (2, [f"{label} can't be read"])
+    return _verify_fd(fd, st, label, max_bytes, size_msg)
+
+
+def _read_fd(fd: int, label: str, max_bytes: int | None, size_msg: str) -> tuple[bytes | None, tuple[int, list[str]] | None]:
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while max_bytes is None or total <= max_bytes:
+            want = 65536 if max_bytes is None else max_bytes + 1 - total
+            chunk = os.read(fd, want)
             if not chunk:
                 break
             chunks.append(chunk)
             total += len(chunk)
     except OSError:
-        return 2, ["the review config can't be read"]
+        return None, (2, [f"{label} can't be read"])
     finally:
         os.close(fd)
     raw = b"".join(chunks)
-    if len(raw) > CONFIG_MAX_BYTES:
-        return 1, ["the review config is larger than 64 KiB"]
+    if max_bytes is not None and len(raw) > max_bytes:
+        return None, (1, [size_msg])
+    return raw, None
+
+
+def _valid_fs_path(path: Path) -> bool:
+    raw = os.fspath(path)
+    if "\x00" in raw:
+        return False
+    try:
+        os.fsencode(raw)
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _read_plain_file(path: Path, label: str, max_bytes: int | None = None, size_msg: str = "") -> tuple[bytes | None, tuple[int, list[str]] | None]:
+    """Read a plain regular file as raw bytes, refusing links, junctions, nested .git, and non-regular files."""
+    if not _valid_fs_path(path):
+        return None, (2, [f"{label} can't be read"])
+    checked = _check_root(path)
+    if checked is None:
+        return None, (1, [f"{label} is not a plain file"])
+    anchor, parts = checked
+    if anchor is None:
+        return None, (1, [f"a git repository or submodule is on the way to {label}, not a plain folder"])
+    if _USE_DIR_FD:
+        dir_fd, err = _walk_dir_posix(anchor, parts[:-1], label)
+        if dir_fd is None:
+            return None, err
+        try:
+            fd, err = _open_leaf_posix(dir_fd, parts[-1], label, max_bytes, size_msg)
+        finally:
+            os.close(dir_fd)
+    else:
+        parent, err = _walk_dir_path(anchor, parts[:-1], label)
+        if parent is None:
+            return None, err
+        fd, err = _open_leaf_path(parent, parts[-1], label, max_bytes, size_msg)
+    if fd is None:
+        return None, err
+    return _read_fd(fd, label, max_bytes, size_msg)
+
+
+def check_config(path: Path) -> tuple[int, list[str]]:
+    """Validate a review config, as the workflow's exclude step does: exit 0 valid, 1 invalid, 2 can't be read.
+    Messages name the rule broken and the entry's number, never a value from the file."""
+    raw, err = _read_plain_file(path, "the review config", CONFIG_MAX_BYTES, "the review config is larger than 64 KiB")
+    if raw is None:
+        return err if err is not None else (2, ["the review config can't be read"])
     if not raw.strip():
         return 1, ["the review config is empty"]
     if raw.startswith(b"\xef\xbb\xbf"):
@@ -615,8 +1022,18 @@ def _resolve_ref_ok(jobs: dict[str, Any], job: dict[str, Any], where: str, probl
 def _check(path: Path) -> tuple[int, list[str]]:
     if yaml is None:
         return 2, ["PyYAML is not installed for this Python (pip install pyyaml, or run it with a Python that has it)"]
+    raw, read_err = _read_plain_file(path, "the workflow")
+    if raw is None:
+        return read_err if read_err is not None else (2, ["the workflow can't be read"])
     try:
-        text = path.read_text(encoding="utf-8")
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return 2, ["the workflow is not valid UTF-8"]
+    # A bare CR (not followed by LF) is normalized to LF by universal newlines, while readers that split lines only
+    # at LF merge the surrounding lines; CRLF stays allowed.
+    if _LONE_CR.search(text):
+        return 2, ["the workflow contains U+000D without U+000A, a line break readers disagree on, which this check doesn't read"]
+    try:
         # Aliases can make a small file expand into a huge tree; a workflow has no need for them.
         # YAML 1.1 (PyYAML) reads NEL, LS, and PS as line breaks and YAML 1.2 doesn't, so text after one can be
         # a comment to this check and part of a run script to another reader; a workflow has no need for them.
@@ -803,6 +1220,21 @@ def _check_any(path: Path) -> tuple[int, list[str]]:
         return 2, [f"{path}: a value in the file can't be read ({type(err).__name__})"]
 
 
+def _is_dir_spelling(raw: str) -> bool:
+    """True when a CLI path ends with a separator or '.' segment, which Path() silently strips."""
+    seps = ("/", "\\") if os.name == "nt" else ("/",)
+    return raw in (".", "..") or raw.endswith(seps) or any(raw.endswith(sep + ".") for sep in seps)
+
+
+def _check_cli_target(raw: str, is_config: bool) -> tuple[int, list[str]]:
+    label = "the review config" if is_config else "the workflow"
+    if "\x00" in raw:
+        return 2, [f"{label} can't be read"]
+    if _is_dir_spelling(raw):
+        return 1, [f"{label} is not a plain file"]
+    return check_config(Path(raw)) if is_config else check(Path(raw))
+
+
 def main(argv: list[str]) -> int:
     # A captured or piped stdout on Windows writes cp1252, which can't hold most non-Latin characters; a key or path
     # holding one would otherwise end the run with a traceback. They're written as backslash escapes instead.
@@ -815,7 +1247,7 @@ def main(argv: list[str]) -> int:
         if len(argv) != 3:
             print("usage: check_boundary.py <path to claude-review.yml>\n       check_boundary.py --config <path to claude-review-config.json>", file=sys.stderr)
             return 2
-        code, messages = check_config(Path(argv[2]))
+        code, messages = _check_cli_target(argv[2], True)
         for line in messages:
             print(("CONFIG: " if code == 1 else "ERROR: ") + _clean_message(line))
         if code == 0:
@@ -824,7 +1256,7 @@ def main(argv: list[str]) -> int:
     if len(argv) != 2:
         print("usage: check_boundary.py <path to claude-review.yml>\n       check_boundary.py --config <path to claude-review-config.json>", file=sys.stderr)
         return 2
-    code, messages = check(Path(argv[1]))
+    code, messages = _check_cli_target(argv[1], False)
     for line in messages:
         print(("BOUNDARY: " if code == 1 else "ERROR: ") + line)
     if code == 0:
