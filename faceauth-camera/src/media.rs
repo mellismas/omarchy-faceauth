@@ -68,21 +68,7 @@ impl MediaDevice {
 
     /// Every `/dev/media*` on the system, in name order.
     pub fn enumerate() -> Vec<PathBuf> {
-        let mut v: Vec<PathBuf> = std::fs::read_dir("/dev")
-            .map(|rd| {
-                rd.filter_map(|e| e.ok())
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|n| n.starts_with("media"))
-                            .unwrap_or(false)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        v.sort();
-        v
+        dev_nodes(Path::new("/dev"), "media")
     }
 
     pub fn path(&self) -> &Path {

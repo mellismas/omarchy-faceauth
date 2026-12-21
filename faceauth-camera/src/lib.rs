@@ -337,20 +337,7 @@ pub struct Probe {
 pub fn probe() -> Result<Probe> {
     let ipu3 = ipu3::probe().context("IPU3 probe")?;
     let mut video_nodes = Vec::new();
-    let mut paths: Vec<PathBuf> = std::fs::read_dir("/dev")
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .map(|n| n.starts_with("video"))
-                        .unwrap_or(false)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    paths.sort();
+    let paths = sys::dev_nodes(Path::new("/dev"), "video");
     for p in paths {
         let Ok(vd) = VideoDevice::open(&p) else {
             continue;
