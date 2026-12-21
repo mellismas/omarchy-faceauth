@@ -16,7 +16,7 @@ use super::stream::TickRecord;
 use super::stream::{Start, Tick};
 use crate::auth::{Authenticator, Outcome};
 use crate::capture::IrCapture;
-use crate::store::{now_secs, Template, UserTemplates, MAX_TEMPLATES};
+use crate::store::{now_secs, Store, Template, UserTemplates, MAX_TEMPLATES};
 use anyhow::{anyhow, Result};
 use std::time::{Duration, Instant};
 
@@ -83,6 +83,27 @@ fn save_round_trace(
     })();
     if let Err(e) = res {
         log::warn!("round recording for {}: {}", user, e);
+    }
+}
+
+/// The outcome of a session that stored `u` for `user`: what it added, how
+/// well the set agrees with itself, and the file the templates rest in, the
+/// sealed blob when there is one, else the plaintext.
+fn enrolled(store: &Store, user: &str, u: &UserTemplates, added: usize) -> Outcome {
+    let (lo, mean, _) = u.self_consistency().unwrap_or((1.0, 1.0, 1.0));
+    let path = if store.is_sealed(user) {
+        store.sealed_path_for(user)
+    } else {
+        store.path_for(user)
+    }
+    .map(|p| p.display().to_string())
+    .unwrap_or_default();
+    Outcome::Enrolled {
+        added,
+        total: u.templates.len(),
+        consistency_min: lo,
+        consistency_mean: mean,
+        path,
     }
 }
 
@@ -568,24 +589,9 @@ fn run_inner(
                 if verify_hits >= 2 {
                     if last == Step::Verify {
                         cap.stop()?;
-                        let (lo, mean, _) = u.self_consistency().unwrap_or((1.0, 1.0, 1.0));
-                        // The file the templates rest in: the sealed blob when the
-                        // store seals, else the plaintext.
-                        let path = if a.store.is_sealed(user) {
-                            a.store.sealed_path_for(user)
-                        } else {
-                            a.store.path_for(user)
-                        }
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default();
+                        let done = enrolled(&a.store, user, &u, added);
                         session.end("done", "Recognised. Enrolment complete.");
-                        return Ok(Outcome::Enrolled {
-                            added,
-                            total: u.templates.len(),
-                            consistency_min: lo,
-                            consistency_mean: mean,
-                            path,
-                        });
+                        return Ok(done);
                     }
                     step = Step::Bridge;
                 }
@@ -704,22 +710,9 @@ fn run_inner(
                                     nd,
                                     sd
                                 );
-                                let (lo, mean, _) = u.self_consistency().unwrap_or((1.0, 1.0, 1.0));
-                                let path = if a.store.is_sealed(user) {
-                                    a.store.sealed_path_for(user)
-                                } else {
-                                    a.store.path_for(user)
-                                }
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default();
+                                let done = enrolled(&a.store, user, &u, added);
                                 session.end("done", "All done. Your nods, shakes and everyday movements are recorded.");
-                                return Ok(Outcome::Enrolled {
-                                    added,
-                                    total: u.templates.len(),
-                                    consistency_min: lo,
-                                    consistency_mean: mean,
-                                    path,
-                                });
+                                return Ok(done);
                             }
                         }
                     }
@@ -727,5 +720,107 @@ fn run_inner(
             }
         }
         broadcast(&tick);
+    }
+}
+
+#[cfg(test)]
+mod enrolled_tests {
+    use super::*;
+    use crate::store::Sealing;
+
+    /// A store in a directory of the test's own that never seals.
+    fn store(name: &str) -> (std::path::PathBuf, Store) {
+        let dir =
+            std::env::temp_dir().join(format!("faceauth-walk-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open_with(&dir, Sealing::Plain("test".into())).unwrap();
+        (dir, store)
+    }
+
+    /// Three looks whose pairs agree at 1, 0 and 0: the least is 0, the
+    /// mean a third.
+    fn three_looks() -> UserTemplates {
+        let mut u = UserTemplates::new("alice", 1000, "glintr100");
+        for embedding in [vec![1.0, 0.0], vec![1.0, 0.0], vec![0.0, 1.0]] {
+            u.templates.push(Template {
+                embedding,
+                quality: 0.9,
+                face_width: 80.0,
+                created: 1,
+                label: "look".into(),
+                device: "ipu3:x".into(),
+                yaw: None,
+                nose_pitch: None,
+            });
+        }
+        u
+    }
+
+    #[test]
+    fn a_plain_set_is_reported_with_its_plaintext_file() {
+        let (dir, store) = store("plain");
+        assert_eq!(
+            enrolled(&store, "alice", &three_looks(), 2),
+            Outcome::Enrolled {
+                added: 2,
+                total: 3,
+                consistency_min: 0.0,
+                consistency_mean: 1.0 / 3.0,
+                path: format!("{}/alice.json", dir.display()),
+            }
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_sealed_set_is_reported_with_its_sealed_file() {
+        let (dir, store) = store("sealed");
+        std::fs::write(dir.join("alice.cred"), b"blob").unwrap();
+        assert_eq!(
+            enrolled(&store, "alice", &three_looks(), 1),
+            Outcome::Enrolled {
+                added: 1,
+                total: 3,
+                consistency_min: 0.0,
+                consistency_mean: 1.0 / 3.0,
+                path: format!("{}/alice.cred", dir.display()),
+            }
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A user name the store has no path for reads as an empty path.
+    #[test]
+    fn a_name_without_a_valid_path_is_reported_with_none() {
+        let (dir, store) = store("badname");
+        assert_eq!(
+            enrolled(&store, "../alice", &three_looks(), 3),
+            Outcome::Enrolled {
+                added: 3,
+                total: 3,
+                consistency_min: 0.0,
+                consistency_mean: 1.0 / 3.0,
+                path: String::new(),
+            }
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A set too small to compare with itself is reported as agreeing.
+    #[test]
+    fn a_set_with_no_pairs_is_reported_as_consistent() {
+        let (dir, store) = store("empty");
+        let u = UserTemplates::new("alice", 1000, "glintr100");
+        assert_eq!(
+            enrolled(&store, "alice", &u, 0),
+            Outcome::Enrolled {
+                added: 0,
+                total: 0,
+                consistency_min: 1.0,
+                consistency_mean: 1.0,
+                path: format!("{}/alice.json", dir.display()),
+            }
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
