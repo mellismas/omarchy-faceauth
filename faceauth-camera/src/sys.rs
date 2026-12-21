@@ -15,7 +15,10 @@
 
 #![allow(non_camel_case_types)]
 
+use anyhow::{Context, Result};
 use nix::{ioctl_read, ioctl_readwrite, ioctl_write_ptr};
+use std::fs::{File, OpenOptions};
+use std::path::Path;
 
 pub const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
 pub const V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
@@ -373,6 +376,16 @@ ioctl_readwrite!(media_ioc_device_info, b'|', 0, media_device_info);
 ioctl_readwrite!(media_ioc_enum_entities, b'|', 1, media_entity_desc);
 ioctl_readwrite!(media_ioc_enum_links, b'|', 2, media_links_enum);
 ioctl_readwrite!(media_ioc_setup_link, b'|', 3, media_link_desc);
+
+/// Open a device node for the ioctls above, which need it readable and
+/// writable. The error names the path.
+pub(crate) fn open_node(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))
+}
 
 pub fn cstr(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());

@@ -3,7 +3,7 @@
 
 use crate::sys::*;
 use anyhow::{bail, Context, Result};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -62,11 +62,7 @@ const LINK_HEADROOM: usize = 16;
 impl MediaDevice {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("open {}", path.display()))?;
+        let file = open_node(&path)?;
         Ok(MediaDevice { file, path })
     }
 
