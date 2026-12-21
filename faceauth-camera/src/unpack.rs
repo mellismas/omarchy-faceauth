@@ -64,12 +64,18 @@ pub fn unpack_grey8(src: &[u8], width: usize, height: usize, dst: &mut [u16]) ->
     true
 }
 
-/// `YUYV`: luma only, widened to 10 bits.
-pub fn unpack_yuyv_luma(src: &[u8], width: usize, height: usize, dst: &mut [u16]) -> bool {
+/// Does `src` hold a whole frame at two bytes a pixel, and `dst` have room
+/// for its samples?
+fn two_byte_frame_fits(src: &[u8], width: usize, height: usize, dst: &[u16]) -> bool {
     let (Some(bytes), Some(pixels)) = (plane(width, height, 2), plane(width, height, 1)) else {
         return false;
     };
-    if src.len() < bytes || dst.len() < pixels {
+    src.len() >= bytes && dst.len() >= pixels
+}
+
+/// `YUYV`: luma only, widened to 10 bits.
+pub fn unpack_yuyv_luma(src: &[u8], width: usize, height: usize, dst: &mut [u16]) -> bool {
+    if !two_byte_frame_fits(src, width, height, dst) {
         return false;
     }
     for i in 0..width * height {
@@ -86,10 +92,7 @@ pub fn unpack_y16(
     shift_down: u32,
     dst: &mut [u16],
 ) -> bool {
-    let (Some(bytes), Some(pixels)) = (plane(width, height, 2), plane(width, height, 1)) else {
-        return false;
-    };
-    if src.len() < bytes || dst.len() < pixels {
+    if !two_byte_frame_fits(src, width, height, dst) {
         return false;
     }
     for i in 0..width * height {
