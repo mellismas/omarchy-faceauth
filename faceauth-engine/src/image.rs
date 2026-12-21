@@ -253,6 +253,9 @@ fn orient_u10<const TRANSPOSE: bool, const FLIP_X: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::noise::noisy;
+
+    const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 
     /// The region mean follows the box, clamps it to the frame, and falls
     /// back to the frame mean when the box misses the frame.
@@ -311,22 +314,10 @@ mod tests {
         assert_eq!(w, g);
     }
 
-    fn noisy(w: usize, h: usize) -> Grey {
-        let mut g = Grey::new(w, h);
-        let mut s = 0x9e37_79b9_7f4a_7c15u64;
-        for v in g.data.iter_mut() {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            *v = (s >> 56) as u8;
-        }
-        g
-    }
-
     /// The single-pass tensor is the old plane-then-copy result, bit for bit.
     #[test]
     fn nchw3_matches_the_plane_copy() {
-        let g = noisy(37, 23);
+        let g = noisy(37, 23, SEED);
         let n = g.width * g.height;
         let plane: Vec<f32> = g.data.iter().map(|&p| (p as f32 - 127.5) / 127.5).collect();
         let mut want = Vec::with_capacity(3 * n);
@@ -340,7 +331,7 @@ mod tests {
     /// before, to the last bit, at the reference frame size.
     #[test]
     fn integer_mean_equals_the_f64_running_sum() {
-        for g in [noisy(480, 640), noisy(3, 1), Grey::new(2, 2)] {
+        for g in [noisy(480, 640, SEED), noisy(3, 1, SEED), Grey::new(2, 2)] {
             let f64_sum = g.data.iter().map(|&v| v as f64).sum::<f64>() / g.data.len() as f64;
             assert_eq!(g.mean().to_bits(), f64_sum.to_bits());
         }

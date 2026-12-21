@@ -5,7 +5,11 @@
 //! ```text
 //! cargo test --release -p faceauth-engine --test bench_frame -- --ignored --nocapture
 //! ```
+#[path = "common/noise.rs"]
+mod noise;
+
 use faceauth_engine::Grey;
+use noise::noisy;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -24,18 +28,6 @@ fn bench(name: &str, iters: usize, mut f: impl FnMut()) -> f64 {
     let med = v[v.len() / 2];
     println!("{:<48} median {:>8.1} us  (min {:>8.1})", name, med, v[0]);
     med
-}
-
-fn noisy(w: usize, h: usize) -> Grey {
-    let mut g = Grey::new(w, h);
-    let mut s = 0x9e37_79b9_7f4a_7c15u64;
-    for v in g.data.iter_mut() {
-        s = s
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        *v = (s >> 56) as u8;
-    }
-    g
 }
 
 /// The letterbox as it was: a bilinear warp at unit scale, then a row copy.
@@ -82,7 +74,7 @@ fn bench_frame_stages() {
             .unwrap_or_default()
             .trim()
     );
-    let img = noisy(480, 640);
+    let img = noisy(480, 640, 0x9e37_79b9_7f4a_7c15);
     let (fw, fh) = (640usize, 640usize);
     bench("letterbox 480x640 -> 640x640, warp (before)", 100, || {
         black_box(letterbox_by_warp(&img, fw, fh));

@@ -244,6 +244,9 @@ fn nms(mut faces: Vec<Face>, iou_threshold: f32) -> Vec<Face> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::noise::noisy;
+
+    const SEED: u64 = 0x2545_f491_4f6c_dd1d;
 
     /// A model whose box or landmark output is shorter than its score
     /// output is an error, not a panic (F9).
@@ -307,24 +310,12 @@ mod tests {
         assert_eq!(missing_outputs(&short), vec!["kps_32".to_string()]);
     }
 
-    fn noisy(w: usize, h: usize) -> Grey {
-        let mut g = Grey::new(w, h);
-        let mut s = 0x2545_f491_4f6c_dd1du64;
-        for v in g.data.iter_mut() {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            *v = (s >> 56) as u8;
-        }
-        g
-    }
-
     /// At unit scale the canvas holds the input rows, unchanged, with zero
     /// padding on the right; the warp the letterbox took before gave the
     /// same pixels (it is the identity there) at 200 times the cost.
     #[test]
     fn letterbox_at_unit_scale_is_a_row_copy() {
-        let img = noisy(480, 640);
+        let img = noisy(480, 640, SEED);
         let (canvas, s) = letterbox(&img, 640, 640);
         assert_eq!(s, 1.0);
         assert_eq!((canvas.width, canvas.height), (640, 640));
@@ -345,7 +336,7 @@ mod tests {
     /// Any other frame size still goes through the warp and comes out scaled.
     #[test]
     fn letterbox_scales_other_sizes() {
-        let img = noisy(1280, 720);
+        let img = noisy(1280, 720, SEED);
         let (canvas, s) = letterbox(&img, 640, 640);
         assert_eq!(s, 0.5);
         let inv = [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0]];
