@@ -681,6 +681,30 @@ mod tests {
         assert!(!buffer_is_usable(V4L2_BUF_FLAG_ERROR, 0));
     }
 
+    /// A node opens for reading and writing (`/` refuses only the writing),
+    /// and a failure names the path and keeps the OS error under it.
+    #[test]
+    fn nodes_open_read_write_or_name_the_path() {
+        for (path, errno) in [("/nonexistent/video0", libc::ENOENT), ("/", libc::EISDIR)] {
+            for e in [
+                VideoDevice::open(path).err().unwrap(),
+                Controls::open(path).err().unwrap(),
+            ] {
+                assert_eq!(e.to_string(), format!("open {path}"));
+                let io = e.downcast_ref::<std::io::Error>().unwrap();
+                assert_eq!(io.raw_os_error(), Some(errno), "{path}");
+            }
+        }
+        // `/dev/null` opens but is no V4L2 node.
+        let e = VideoDevice::open("/dev/null").err().unwrap();
+        assert_eq!(e.to_string(), "/dev/null: QUERYCAP");
+        let c = Controls::open("/dev/null").unwrap();
+        assert_eq!(c.path(), Path::new("/dev/null"));
+        // SAFETY: F_GETFL on a descriptor `c` holds open; no pointer argument.
+        let flags = unsafe { libc::fcntl(c.file.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDWR);
+    }
+
     #[test]
     fn control_keys_match_v4l2_ctl() {
         assert_eq!(control_key("Strobe Output Enable"), "strobe_output_enable");

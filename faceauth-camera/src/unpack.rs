@@ -207,6 +207,41 @@ mod tests {
         assert!(!unpack_ipu3_10(&[0u8; 100], 640, 480, &mut dst));
     }
 
+    /// The two-byte UVC decoders at the exact buffer sizes: the samples, then
+    /// a refusal that writes nothing for a source one byte short, a
+    /// destination one sample short, and dimensions that overflow.
+    #[test]
+    fn two_byte_decoders_read_whole_frames_and_refuse_short_ones() {
+        type Decode = fn(&[u8], usize, usize, &mut [u16]) -> bool;
+        let decoders: [(&str, Decode, [u16; 4]); 3] = [
+            ("YUYV", unpack_yuyv_luma, [0x3fc, 0x004, 0x200, 0x048]),
+            (
+                "Y10",
+                |s, w, h, d| unpack_y16(s, w, h, 0, d),
+                [0x3ff, 0x201, 0x080, 0x012],
+            ),
+            (
+                "Y16",
+                |s, w, h, d| unpack_y16(s, w, h, 6, d),
+                [0x3ff, 0x008, 0x002, 0x0d0],
+            ),
+        ];
+        let src = [0xff, 0xff, 0x01, 0x02, 0x80, 0x00, 0x12, 0x34];
+        for (name, decode, want) in decoders {
+            // One sample more than the frame needs: it is left alone.
+            let mut dst = [7u16; 5];
+            assert!(decode(&src, 2, 2, &mut dst), "{name}");
+            assert_eq!((&dst[..4], dst[4]), (&want[..], 7), "{name}");
+
+            let mut dst = [7u16; 4];
+            assert!(!decode(&src[..7], 2, 2, &mut dst), "{name}: short source");
+            assert!(!decode(&src, 2, 2, &mut dst[..3]), "{name}: short output");
+            let huge = usize::MAX / 2 + 1;
+            assert!(!decode(&src, huge, 2, &mut dst), "{name}: overflow");
+            assert_eq!(dst, [7; 4], "{name}: written on refusal");
+        }
+    }
+
     /// Dimensions whose product overflows are refused, not wrapped into a
     /// size check that passes (F14).
     #[cfg(feature = "dev-tools")]

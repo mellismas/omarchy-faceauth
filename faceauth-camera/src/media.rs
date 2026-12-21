@@ -185,3 +185,27 @@ impl MediaDevice {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The graph node opens for reading and writing (link setup needs both),
+    /// and a failure names the path and keeps the OS error under it.
+    #[test]
+    fn a_media_node_opens_read_write_or_names_the_path() {
+        let missing = MediaDevice::open("/nonexistent/media0").err().unwrap();
+        assert_eq!(missing.to_string(), "open /nonexistent/media0");
+        assert_eq!(
+            missing
+                .downcast_ref::<std::io::Error>()
+                .and_then(|io| io.raw_os_error()),
+            Some(libc::ENOENT)
+        );
+        let m = MediaDevice::open("/dev/null").unwrap();
+        assert_eq!(m.path(), Path::new("/dev/null"));
+        // SAFETY: F_GETFL on a descriptor `m` holds open; no pointer argument.
+        let flags = unsafe { libc::fcntl(m.file.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDWR);
+    }
+}
