@@ -186,6 +186,25 @@ impl MediaDevice {
 mod tests {
     use super::*;
 
+    /// `/dev/media*` in name order, against a listing built another way. On a
+    /// machine without a media controller both sides are empty.
+    #[test]
+    fn enumerate_lists_the_media_nodes_in_name_order() {
+        let mut want = Vec::new();
+        for entry in std::fs::read_dir("/dev").unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            if name.get(..5) == Some("media") {
+                want.push(format!("/dev/{name}"));
+            }
+        }
+        want.sort_unstable();
+        let got: Vec<String> = MediaDevice::enumerate()
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        assert_eq!(got, want);
+    }
+
     /// The graph node opens for reading and writing (link setup needs both),
     /// and a failure names the path and keeps the OS error under it.
     #[test]
