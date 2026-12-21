@@ -819,3 +819,81 @@ mod probe_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod enrolled_set_tests {
+    use super::*;
+    use crate::store::Sealing;
+
+    /// A plaintext store in a directory of the test's own with one set that
+    /// loads ("enrolled"), one that does not parse ("broken"), and nothing
+    /// for anyone else.
+    fn store(name: &str) -> (std::path::PathBuf, Store) {
+        let dir =
+            std::env::temp_dir().join(format!("faceauth-auth-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open_with(&dir, Sealing::Plain("test".into())).unwrap();
+        let u = UserTemplates::new("enrolled", 1000, "glintr100");
+        std::fs::write(
+            store.path_for("enrolled").unwrap(),
+            serde_json::to_string(&u).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(store.path_for("broken").unwrap(), "not a template set").unwrap();
+        (dir, store)
+    }
+
+    /// An attempt without a readable set is refused before the camera, and
+    /// for its own reason: nothing enrolled, or the store's error. The set
+    /// is read before the cooldown, so a user on hold with no set hears that
+    /// nothing is enrolled, and only an enrolled one hears the hold. Needs
+    /// the installed models to build an `Authenticator`; without them it is
+    /// skipped, loudly. The camera paths name nothing, so no camera opens.
+    #[test]
+    fn an_attempt_without_a_readable_set_is_refused_before_the_cooldown() {
+        let cfg = Config {
+            ir_video: Some("/nonexistent/video".into()),
+            ir_subdev: Some("/nonexistent/subdev".into()),
+            ..Default::default()
+        };
+        if !cfg.models_dir.exists() {
+            eprintln!(
+                "SKIPPED (not a pass): no models in {}",
+                cfg.models_dir.display()
+            );
+            return;
+        }
+        let (dir, store) = store("attempt");
+        let unreadable = store.load("broken").unwrap_err().to_string();
+        let mut a = Authenticator {
+            pipeline: Pipeline::load(&cfg.models_dir).unwrap(),
+            cfg,
+            store,
+            last_match: Default::default(),
+            failures: Default::default(),
+            last_consent: Default::default(),
+            last_exposure: None,
+        };
+        for user in ["nobody", "broken", "enrolled"] {
+            let s = a.failures.entry(user.to_string()).or_default();
+            for _ in 0..crate::auth::cooldown::COOLDOWN_FAILURES {
+                s.charge(Instant::now());
+            }
+        }
+        let error = Outcome::Error {
+            message: unreadable,
+        };
+        assert_eq!(a.authenticate("nobody"), Outcome::NotEnrolled);
+        assert_eq!(a.authenticate("broken"), error);
+        assert!(matches!(
+            a.authenticate("enrolled"),
+            Outcome::Cooldown { .. }
+        ));
+        #[cfg(feature = "dev-tools")]
+        {
+            assert_eq!(a.sweep("nobody", 3.0), Outcome::NotEnrolled);
+            assert_eq!(a.sweep("broken", 3.0), error);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
