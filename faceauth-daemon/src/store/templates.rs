@@ -418,6 +418,13 @@ mod tests {
         v.iter().map(|x| x / n).collect()
     }
 
+    /// The labels still in the set, sorted.
+    fn kept_labels(u: &UserTemplates) -> Vec<&str> {
+        let mut kept: Vec<&str> = u.templates.iter().map(|t| t.label.as_str()).collect();
+        kept.sort();
+        kept
+    }
+
     /// Pruning drops the copies of a look the set already has and keeps
     /// the different ones. The looks here agree at 0.8 (a person with and
     /// without glasses, a turned head), as real looks of one face do.
@@ -434,10 +441,8 @@ mod tests {
         u.templates.push(mk(vec![0.8, 0.6, 0.0], "b"));
         u.templates.push(mk(vec![0.8, 0.0, 0.6], "c"));
         assert_eq!(u.prune_to(3), 2);
-        let mut kept: Vec<&str> = u.templates.iter().map(|t| t.label.as_str()).collect();
-        kept.sort();
         assert_eq!(
-            kept,
+            kept_labels(&u),
             vec!["a", "b", "c"],
             "one of each look survives; the near copies go"
         );
@@ -482,9 +487,11 @@ mod tests {
             "then the poor crop"
         );
         assert_eq!(u.prune_to(3), 1);
-        let mut kept: Vec<&str> = u.templates.iter().map(|t| t.label.as_str()).collect();
-        kept.sort();
-        assert_eq!(kept, vec!["look-1", "look-2", "look-3"], "then a near copy");
+        assert_eq!(
+            kept_labels(&u),
+            vec!["look-1", "look-2", "look-3"],
+            "then a near copy"
+        );
     }
 
     /// The mesh floors sit a margin under the lowest point at which any of
