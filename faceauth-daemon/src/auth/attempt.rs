@@ -71,14 +71,9 @@ impl Authenticator {
     #[cfg(feature = "dev-tools")]
     pub fn sweep(&mut self, user: &str, seconds: f32) -> Outcome {
         let t0 = Instant::now();
-        let templates = match self.store.load(user) {
-            Ok(Some(t)) => t,
-            Ok(None) => return Outcome::NotEnrolled,
-            Err(e) => {
-                return Outcome::Error {
-                    message: e.to_string(),
-                }
-            }
+        let templates = match load_enrolled(&self.store, user) {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
         };
         let r = (|| -> Result<Outcome> {
             let mut cap = IrCapture::open(&self.cfg)?;
@@ -217,14 +212,9 @@ impl Authenticator {
     }
 
     pub fn authenticate(&mut self, user: &str) -> Outcome {
-        let templates = match self.store.load(user) {
-            Ok(Some(t)) => t,
-            Ok(None) => return Outcome::NotEnrolled,
-            Err(e) => {
-                return Outcome::Error {
-                    message: e.to_string(),
-                }
-            }
+        let templates = match load_enrolled(&self.store, user) {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
         };
         // Cooldown: a print held up at the lock screen does not get unlimited tries.
         if let Some(hold) = self.hold_for(user) {
@@ -604,6 +594,19 @@ impl Authenticator {
     }
 }
 
+/// `user`'s templates, or the outcome that refuses an attempt without them:
+/// `NotEnrolled` with nothing on file, the store's own error when what is
+/// there cannot be read.
+fn load_enrolled(store: &Store, user: &str) -> std::result::Result<UserTemplates, Outcome> {
+    match store.load(user) {
+        Ok(Some(t)) => Ok(t),
+        Ok(None) => Err(Outcome::NotEnrolled),
+        Err(e) => Err(Outcome::Error {
+            message: e.to_string(),
+        }),
+    }
+}
+
 /// The best template score at or above which a probe's face reads as
 /// likely the asking user. Below `accept_threshold` on purpose: it is a
 /// filter that spares the lock screen a full scan when the face at the
@@ -841,6 +844,25 @@ mod enrolled_set_tests {
         .unwrap();
         std::fs::write(store.path_for("broken").unwrap(), "not a template set").unwrap();
         (dir, store)
+    }
+
+    /// The two refusals and the set itself, without the models.
+    #[test]
+    fn a_missing_set_and_an_unreadable_one_are_refused_for_their_own_reason() {
+        let (dir, store) = store("load");
+        let unreadable = store.load("broken").unwrap_err().to_string();
+        assert_eq!(
+            load_enrolled(&store, "nobody").unwrap_err(),
+            Outcome::NotEnrolled
+        );
+        assert_eq!(
+            load_enrolled(&store, "broken").unwrap_err(),
+            Outcome::Error {
+                message: unreadable
+            }
+        );
+        assert_eq!(load_enrolled(&store, "enrolled").unwrap().user, "enrolled");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// An attempt without a readable set is refused before the camera, and
