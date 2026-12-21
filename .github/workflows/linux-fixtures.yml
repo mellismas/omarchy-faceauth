@@ -23,52 +23,45 @@ concurrency:
 jobs:
   linux:
     if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && (github.event.action != 'labeled' || github.event.label.name == 'ci-final'))
-    name: Debian Linux build and fixtures
+    name: ${{ matrix.distro }} Linux build and fixtures
+    strategy:
+      # One distribution's failure doesn't cancel the other's run.
+      fail-fast: false
+      matrix:
+        include:
+          - distro: Debian
+            container: rust:1-bookworm
+            prepare: |
+              apt-get update
+              apt-get install -y --no-install-recommends libpam0g-dev
+          - distro: Arch
+            container: archlinux:base-devel
+            prepare: pacman -Syu --noconfirm --needed git rust pam
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    container: rust:1-bookworm
+    container: ${{ matrix.container }}
     steps:
       # Dependencies and the fixture user exist only in the job container.
       - name: Prepare build dependencies
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends libpam0g-dev
+          ${{ matrix.prepare }}
           useradd --create-home fixture
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build and test as an unprivileged user
-        working-directory: .
-        env:
-          CARGO_HOME: /tmp/fixture-cargo
+      - name: Give the unprivileged user the checkout
+        run: chown -R fixture:fixture "$GITHUB_WORKSPACE"
+      - name: Check the tracked file names
+        if: matrix.distro == 'Debian'
         run: |
-          chown -R fixture:fixture "$GITHUB_WORKSPACE"
-          runuser -u fixture -- /usr/bin/python3 -I -B .github/check_tracked_names.py
+          runuser -u fixture -- bash .github/check-tracked-names.sh
           runuser -u fixture -- /usr/bin/python3 -I -B tests/test_tracked_names.py
-          runuser -u fixture -- cargo build --locked --workspace --release
-          runuser -u fixture -- cargo test --locked -p faceauth-daemon --lib server:: -- --nocapture
-          runuser -u fixture -- cargo test --locked -p pam_faceauth --lib -- --nocapture
-
-  arch:
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && (github.event.action != 'labeled' || github.event.label.name == 'ci-final'))
-    name: Arch Linux build and fixtures
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    container: archlinux:base-devel
-    steps:
-      - name: Prepare build dependencies
-        run: |
-          pacman -Syu --noconfirm --needed git rust pam
-          useradd --create-home fixture
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+          runuser -u fixture -- bash tests/tracked-names-test.sh
       - name: Build and test as an unprivileged user
         working-directory: .
         env:
           CARGO_HOME: /tmp/fixture-cargo
         run: |
-          chown -R fixture:fixture "$GITHUB_WORKSPACE"
           runuser -u fixture -- cargo build --locked --workspace --release
           runuser -u fixture -- cargo test --locked -p faceauth-daemon --lib server:: -- --nocapture
           runuser -u fixture -- cargo test --locked -p pam_faceauth --lib -- --nocapture

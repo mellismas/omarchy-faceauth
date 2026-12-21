@@ -1,54 +1,46 @@
-"""Exercise the PR filename check against real Git indexes."""
+"""Exercise the PR filename check on path lists; tracked-names-test.sh adds real Git indexes."""
 
-import os
-import subprocess
-import sys
-import tempfile
+import contextlib
+import importlib.util
+import io
 import unittest
+from dataclasses import dataclass
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECK = ".github/check_tracked_names.py"
-CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
 
-def run_check(directory: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, "-I", "-B", ROOT / CHECK],
-        cwd=directory,
-        env={**CLEAN_ENV, "GIT_CEILING_DIRECTORIES": str(directory.resolve().parent)},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+@dataclass
+class Result:
+    returncode: int
+    stderr: str
 
 
-def check_index(*paths: bytes) -> subprocess.CompletedProcess[str]:
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
+def run_check(data: bytes) -> Result:
+    """Run the check with `data` on its standard input."""
+    spec = importlib.util.spec_from_file_location("check_tracked_names", ROOT / CHECK)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    stderr = io.StringIO()
+    with (
+        mock.patch("sys.argv", [CHECK]),
+        mock.patch("sys.stdin", io.TextIOWrapper(io.BytesIO(data))),
+        contextlib.redirect_stderr(stderr),
+    ):
+        return Result(module.main(), stderr.getvalue())
 
-        def git(*args: str, data: bytes = b"") -> bytes:
-            return subprocess.run(
-                ["git", *args],
-                cwd=root,
-                env=CLEAN_ENV,
-                input=data,
-                stdout=subprocess.PIPE,
-                check=True,
-            ).stdout
 
-        git("init", "-q")
-        # Populate the index directly so the host filesystem can't recase the names.
-        blob = git("hash-object", "-w", "--stdin").strip()
-        entries = b"".join(b"100644 " + blob + b"\t" + path + b"\0" for path in paths)
-        git("update-index", "-z", "--index-info", data=entries)
-        return run_check(root)
+def check_index(*paths: bytes) -> Result:
+    return run_check(b"".join(path + b"\0" for path in paths))
 
 
 class TrackedNames(unittest.TestCase):
     def test_pr_job_checks_tracked_names(self) -> None:
         workflow = (ROOT / ".github/workflows/linux-fixtures.yml").read_text("utf-8")
-        command = f"runuser -u fixture -- /usr/bin/python3 -I -B {CHECK}"
+        command = "runuser -u fixture -- bash .github/check-tracked-names.sh"
         self.assertTrue(
             any(line.strip() == command for line in workflow.splitlines()),
             "PR workflow has no tracked-name check to reject .GITLEAKSIGNORE",
@@ -111,22 +103,17 @@ class TrackedNames(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_invalid_lists_fail_cleanly(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            unavailable = run_check(Path(tmp))
-        self.assertEqual(len(unavailable.stderr.splitlines()), 1, unavailable.stderr)
-        for result, reason in (
-            (unavailable, "git ls-files"),
-            (check_index(), "empty"),
-            (check_index(b"bad-\xff"), "UTF-8"),
+        for data, reason in (
+            (b"", "empty"),
+            (b"README.md", "final NUL"),
+            (b"README.md\0\0", "empty path"),
+            (b"bad-\xff\0", "UTF-8"),
         ):
             with self.subTest(reason=reason):
+                result = run_check(data)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(reason, result.stderr)
-                self.assertNotIn("Traceback", result.stderr)
-
-    def test_repository_passes(self) -> None:
-        result = run_check(ROOT)
-        self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
 
 
 if __name__ == "__main__":

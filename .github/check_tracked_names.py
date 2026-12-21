@@ -1,6 +1,9 @@
-"""Require the lowercase CODEOWNERS spelling of tracked scanner inputs."""
+"""Require the lowercase CODEOWNERS spelling of tracked scanner inputs.
 
-import subprocess
+Reads the tracked paths from standard input, as Git prints them with -z.
+Run it through check-tracked-names.sh, which also fails when Git does.
+"""
+
 import sys
 import unicodedata
 
@@ -23,18 +26,11 @@ def folded_name(name: str) -> str:
 
 
 def main() -> int:
-    """Check every tracked path; return 0 if clean, 1 on a variant spelling, 2 on bad input."""
+    """Check every path on stdin; return 0 if clean, 1 on a variant spelling, 2 on bad input."""
     if len(sys.argv) != 1:
-        print("Usage: check_tracked_names.py (no arguments)", file=sys.stderr)
+        print("Usage: check-tracked-names.sh (no arguments)", file=sys.stderr)
         return 2
-    try:
-        raw = subprocess.check_output(
-            ["git", "ls-files", "-z", "--full-name", "--", ":/"], stderr=subprocess.PIPE
-        )
-    except (OSError, subprocess.CalledProcessError) as error:
-        print(f"Cannot read tracked paths with git ls-files: {error}", file=sys.stderr)
-        return 2
-
+    raw = sys.stdin.buffer.read()
     if not raw or not raw.endswith(b"\0"):
         print("git ls-files list is empty or missing its final NUL", file=sys.stderr)
         return 2
