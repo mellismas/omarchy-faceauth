@@ -30,18 +30,11 @@ fn bench(name: &str, iters: usize, mut f: impl FnMut()) -> f64 {
     med
 }
 
-/// The letterbox as it was: a bilinear warp at unit scale, then a row copy.
+/// The letterbox as it was, at the unit scale this bench runs: a bilinear
+/// warp that changes nothing, then the row copy.
 fn letterbox_by_warp(img: &Grey, fw: usize, fh: usize) -> Grey {
-    let s = (fw as f32 / img.width as f32).min(fh as f32 / img.height as f32);
-    let mut canvas = Grey::new(fw, fh);
-    let rw = (img.width as f32 * s) as usize;
-    let rh = (img.height as f32 * s) as usize;
-    let inv = [[1.0 / s, 0.0, 0.0], [0.0, 1.0 / s, 0.0]];
-    let resized = img.warp_affine(&inv, rw, rh);
-    for y in 0..rh {
-        canvas.data[y * fw..y * fw + rw].copy_from_slice(&resized.data[y * rw..(y + 1) * rw]);
-    }
-    canvas
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    letterbox_by_copy(&img.warp_affine(&identity, img.width, img.height), fw, fh)
 }
 
 /// The letterbox as it is at unit scale: rows copied straight in.
