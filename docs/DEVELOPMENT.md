@@ -103,6 +103,13 @@ one line per frame in the same format, so a live misfire drops straight
 into a test. Whenever a gesture misfires live, pull the recording, add it
 with a one-line label, and let the suite fail before you touch a detector.
 
+The camera tests (`faceauth-camera/tests/streaming.rs`) take real looks, so
+they are ignored unless asked for, and they need a camera nothing else is
+using. The kernel's virtual camera, `vivid`, will do. The file's header gives
+the command. On a kernel driver without user memory, use the second test. The
+third unplugs the camera during a look and works only with `vivid`. The fourth
+puts the machine to sleep during a look, so run it in an emulator.
+
 ## The consent lane, step by step
 
 What the daemon does between a `sudo` and its approval, in the order the
@@ -447,6 +454,21 @@ because the hardened unit has an empty capability set and a PAM session
 opened from inside the sandbox fails. A transient test unit must never be
 given `RuntimeDirectory=faceauth`: systemd removes that directory when the
 unit exits and takes the live socket with it.
+
+**Frame memory.** The daemon sets aside the memory for six camera frames
+(2.4 MB) when it starts and lends it to the camera for each look
+(`V4L2_MEMORY_USERPTR`). Asking the driver for buffers on every look made the
+kernel find blocks of up to hundreds of kilobytes each time; with free memory
+in smaller pieces it killed other programs to make room (issue #67). The
+memory is locked so it stays out of swap; if the lock is refused, the daemon
+logs a warning and carries on without it. The camera itself is still closed
+between looks, so other programs can use it. Closing it makes the driver let go
+of the memory, which is then wiped. If the camera was unplugged during the
+look, the wiped memory is given up and the next look sets aside new. There is
+one exception: if a child process still holds the camera file after an unplug,
+some drivers keep writing, but only to memory that was already given up. A driver
+that says it can't write to a program's memory allocates its own buffers for
+every look, as before, and the log says so once.
 
 ## Conventions
 

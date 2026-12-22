@@ -10,6 +10,18 @@ use faceauth_engine::{Face, Grey};
 use std::path::Path;
 use std::time::Duration;
 
+/// Frames in the camera's queue during a look.
+const FRAMES: u32 = 6;
+/// One IR frame as the IPU3 delivers it: 480 lines of 640 packed 10-bit
+/// pixels, 832 bytes a line. A camera with larger frames gets more memory on
+/// its first look.
+const FRAME_BYTES: usize = 832 * 480;
+
+/// Set aside the memory every look borrows, while the machine has plenty.
+pub fn reserve_frames() -> Result<()> {
+    faceauth_camera::frames::reserve(FRAMES as usize, FRAME_BYTES)
+}
+
 pub struct IrCapture {
     cam: Camera,
     pub illuminator: Option<Illuminator>,
@@ -158,7 +170,7 @@ impl IrCapture {
                     )
                 }
             };
-        let mut cam = Camera::open(&video, &subdev, width, height, pixelformat, 6)
+        let mut cam = Camera::open(&video, &subdev, width, height, pixelformat, FRAMES)
             .context("open IR camera")?;
         // Nothing here multiplies the frame by a digital gain, so the loop
         // must not climb one: at 4.0 a dark spell would spend seven steps

@@ -4,8 +4,10 @@
 //! V4L2 node and the struct is the one the ioctl number names. The SAFETY
 //! lines below say what else, if anything, a call relies on.
 
+use crate::frames::{self, Lent};
 use crate::sys::*;
 use anyhow::{anyhow, bail, Context, Result};
+use nix::errno::Errno;
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::sys::mman::{mmap, munmap, MapFlags, ProtFlags};
 use std::fs::{File, OpenOptions};
@@ -13,6 +15,7 @@ use std::num::NonZeroUsize;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::Once;
 use std::time::Duration;
 
 /// A capture format as the node reports it after `S_FMT`.
@@ -26,19 +29,29 @@ pub struct Format {
     pub multiplanar: bool,
 }
 
-struct MappedBuffer {
+/// Where one of the driver's buffers sits in this process.
+struct Buffer {
     ptr: NonNull<libc::c_void>,
     len: usize,
 }
 
-/// A V4L2 capture node with mmap streaming.
+/// A V4L2 capture node, streaming into this process's reserved frame memory
+/// (`frames`), or into the driver's own buffers when it can't do that.
 pub struct VideoDevice {
     file: File,
     path: PathBuf,
     buf_type: u32,
     format: Option<Format>,
-    buffers: Vec<MappedBuffer>,
+    /// `V4L2_MEMORY_USERPTR` for reserved memory, `V4L2_MEMORY_MMAP` for the
+    /// driver's.
+    memory: u32,
+    buffers: Vec<Buffer>,
     streaming: bool,
+    /// The reserved memory `buffers` points into, while it is borrowed. Stays
+    /// below `file`: fields drop in this order, and closing the camera makes
+    /// the driver let go of the memory, also when it was unplugged during the
+    /// look and refused to stop.
+    lent: Option<Lent>,
 }
 
 /// One dequeued frame. Re-queued on drop.
@@ -98,7 +111,9 @@ impl VideoDevice {
             path,
             buf_type,
             format: None,
+            memory: V4L2_MEMORY_USERPTR,
             buffers: Vec::new(),
+            lent: None,
             streaming: false,
         })
     }
@@ -213,23 +228,85 @@ impl VideoDevice {
         self.format.as_ref()
     }
 
-    /// Request and map `count` buffers, and queue them all.
+    /// Give the camera `count` frames of reserved memory and queue them all.
+    /// The driver allocates frames only when it can't write to memory that
+    /// isn't its own: that request can make the kernel kill another program
+    /// (issue #67).
     pub fn request_buffers(&mut self, count: u32) -> Result<usize> {
-        if self.format.is_none() {
-            bail!("request_buffers before set_format");
+        let size = match &self.format {
+            Some(f) => f.sizeimage as usize,
+            None => bail!("request_buffers before set_format"),
+        };
+        let granted = match self.ask_for_buffers(count, V4L2_MEMORY_USERPTR) {
+            Ok(n) => {
+                self.lend_frames(n, size)?;
+                n
+            }
+            // The driver has no such mode. Any other error, a busy camera
+            // among them, ends this look.
+            Err(Errno::EINVAL) => {
+                static TOLD: Once = Once::new();
+                TOLD.call_once(|| {
+                    log::info!(
+                        "{}: no user memory, so the driver allocates frame buffers for every look",
+                        self.path.display()
+                    )
+                });
+                let n = self
+                    .ask_for_buffers(count, V4L2_MEMORY_MMAP)
+                    .context("REQBUFS")?;
+                self.map_buffers(n)?;
+                n
+            }
+            Err(e) => return Err(e).context("REQBUFS"),
+        };
+        if granted == 0 {
+            bail!("{}: driver granted no buffers", self.path.display());
         }
+        for index in 0..granted {
+            self.queue(index)?;
+        }
+        Ok(granted as usize)
+    }
+
+    /// `REQBUFS`: how many buffers the driver granted.
+    fn ask_for_buffers(&mut self, count: u32, memory: u32) -> nix::Result<u32> {
         let mut r = v4l2_requestbuffers {
             count,
             type_: self.buf_type,
-            memory: V4L2_MEMORY_MMAP,
+            memory,
             ..Default::default()
         };
         // SAFETY: the `sys` rule.
-        unsafe { vidioc_reqbufs(self.file.as_raw_fd(), &mut r) }.context("REQBUFS")?;
-        if r.count == 0 {
-            bail!("{}: driver granted no buffers", self.path.display());
+        unsafe { vidioc_reqbufs(self.file.as_raw_fd(), &mut r) }?;
+        self.memory = memory;
+        Ok(r.count)
+    }
+
+    /// Point `count` buffers at reserved memory. The camera is still told to
+    /// write there only by `queue`.
+    fn lend_frames(&mut self, count: u32, size: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
         }
-        for index in 0..r.count {
+        let memory = frames::lend(count as usize, size)?;
+        // Both or neither: `Drop` unmaps `buffers` as the driver's own unless
+        // `lent` says they are reserved memory.
+        self.buffers = (0..count as usize)
+            .map(|index| {
+                let ptr = memory
+                    .frame(index)
+                    .ok_or_else(|| anyhow!("no room for frame {index}"))?;
+                Ok(Buffer { ptr, len: size })
+            })
+            .collect::<Result<_>>()?;
+        self.lent = Some(memory);
+        Ok(())
+    }
+
+    /// Map the driver's own `count` buffers.
+    fn map_buffers(&mut self, count: u32) -> Result<()> {
+        for index in 0..count {
             let (offset, length) = self.query_buffer(index)?;
             // SAFETY: a read-only shared mapping of a buffer the driver
             // reported at this offset and length; it is unmapped only in
@@ -245,12 +322,9 @@ impl VideoDevice {
                 )
             }
             .context("mmap")?;
-            self.buffers.push(MappedBuffer { ptr, len: length });
+            self.buffers.push(Buffer { ptr, len: length });
         }
-        for index in 0..r.count {
-            self.queue(index)?;
-        }
-        Ok(r.count as usize)
+        Ok(())
     }
 
     fn query_buffer(&self, index: u32) -> Result<(u64, usize)> {
@@ -281,14 +355,25 @@ impl VideoDevice {
         let mut b = v4l2_buffer {
             index,
             type_: self.buf_type,
-            memory: V4L2_MEMORY_MMAP,
+            memory: self.memory,
             ..Default::default()
         };
+        if self.lent.is_some() {
+            let frame = self
+                .buffers
+                .get(index as usize)
+                .ok_or_else(|| anyhow!("no buffer {index}"))?;
+            plane.m = frame.ptr.as_ptr() as u64;
+            plane.length = u32::try_from(frame.len).context("frame size")?;
+            b.m = plane.m;
+            b.length = plane.length;
+        }
         if self.multiplanar() {
             b.m = &mut plane as *mut v4l2_plane as u64;
             b.length = 1;
         }
-        // SAFETY: as in `query_buffer`.
+        // SAFETY: as in `query_buffer`. Reserved memory queued here stays
+        // mapped until the camera is closed (`lent`).
         unsafe { vidioc_qbuf(self.file.as_raw_fd(), &mut b) }.context("QBUF")?;
         Ok(())
     }
@@ -341,7 +426,7 @@ impl VideoDevice {
             let mut plane = v4l2_plane::default();
             let mut b = v4l2_buffer {
                 type_: self.buf_type,
-                memory: V4L2_MEMORY_MMAP,
+                memory: self.memory,
                 ..Default::default()
             };
             if self.multiplanar() {
@@ -371,8 +456,8 @@ impl VideoDevice {
                 continue;
             }
             let used = used.min(buf.len);
-            // SAFETY: the mapping is MAP_SHARED read-only and lives as long as
-            // `self`; the driver does not write a dequeued buffer until it is
+            // SAFETY: the memory, the driver's or reserved, stays mapped as long
+            // as `self`; the driver does not write a dequeued buffer until it is
             // queued again, which `FrameRef::drop` does after this borrow ends.
             let data = unsafe { std::slice::from_raw_parts(buf.ptr.as_ptr() as *const u8, used) };
             return Ok(Some(FrameRef {
@@ -393,13 +478,20 @@ pub fn buffer_is_usable(flags: u32, bytesused: usize) -> bool {
     flags & V4L2_BUF_FLAG_ERROR == 0 && bytesused > 0
 }
 
-impl VideoDevice {}
-
 impl Drop for VideoDevice {
     fn drop(&mut self) {
-        let _ = self.stream_off();
+        let stopped = self.stream_off();
+        if let Some(lent) = &mut self.lent {
+            // An unplugged camera refuses to stop. Closing it ends the look
+            // all the same, but the next look gets fresh memory.
+            if let Err(e) = stopped {
+                log::warn!("{}: {e:#}", self.path.display());
+                lent.retire();
+            }
+            return;
+        }
         for b in self.buffers.drain(..) {
-            // SAFETY: each mapping was made by `request_buffers` with this
+            // SAFETY: each mapping was made by `map_buffers` with this
             // pointer and length, and no `FrameRef` can outlive `self`.
             unsafe {
                 let _ = munmap(b.ptr, b.len);
