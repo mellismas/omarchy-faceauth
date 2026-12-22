@@ -324,8 +324,6 @@ struct Loop {
     /// The camera crate's own exposure loop, the one the daemon runs, so
     /// the bring-up tools meter the way the daemon does (J10).
     ae: calib::AutoExposure,
-    exposure: Exposure,
-    metering: calib::Metering,
     /// Hold the exposure where it started instead of metering: for a frame
     /// meant to look like the gate's own, which freezes exposure too.
     fixed: bool,
@@ -344,8 +342,6 @@ impl Loop {
             frame: Frame::new(0, 0),
             frames: 0,
             ae,
-            exposure: start,
-            metering: Default::default(),
             fixed: false,
         })
     }
@@ -357,16 +353,9 @@ impl Loop {
         }
         self.frames += 1;
         if !self.fixed {
-            let w = self
-                .window
-                .unwrap_or_else(|| Window::centre(self.frame.width, self.frame.height))
-                .clamp(self.frame.width, self.frame.height);
-            if let Some(next) = self.ae.observe(&self.frame.px, self.frame.width, w) {
-                self.cam.set_exposure(next)?;
-                self.ae.exposure = next;
-                self.exposure = next;
-            }
-            self.metering = self.ae.metering;
+            let size = (self.frame.width, self.frame.height);
+            let set = |e| self.cam.set_exposure(e);
+            self.ae.track(&self.frame.px, size, self.window, set)?;
         }
         Ok(true)
     }
@@ -495,26 +484,26 @@ fn cam_test(rest: &[&str]) -> Result<()> {
                 el,
                 ir_loop.frames,
                 ir_loop.frames as f64 / el,
-                ir_loop.exposure.exposure,
-                ir_loop.exposure.gain,
-                ir_loop.exposure.dgain,
+                ir_loop.ae.exposure.exposure,
+                ir_loop.ae.exposure.gain,
+                ir_loop.ae.exposure.dgain,
                 ir_black,
                 ir_white,
-                ir_loop.metering.mean,
-                ir_loop.metering.clip
+                ir_loop.ae.metering.mean,
+                ir_loop.ae.metering.clip
             );
             if let Some(r) = &rgb_loop {
                 line += &format!(
                     " | RGB {:4} fr ({:4.1} fps) exp={:4} dg={:.2} blk={} wb={:.2}/{:.2} meter {:.2}/{:.2}",
                     r.frames,
                     r.frames as f64 / el,
-                    r.exposure.exposure,
-                    r.exposure.dgain,
+                    r.ae.exposure.exposure,
+                    r.ae.exposure.dgain,
                     rgb_black,
                     wb.wr,
                     wb.wb,
-                    r.metering.mean,
-                    r.metering.clip
+                    r.ae.metering.mean,
+                    r.ae.metering.clip
                 );
             }
             if let Some(i) = &illum {
@@ -539,7 +528,7 @@ fn cam_test(rest: &[&str]) -> Result<()> {
                 rgb_black,
                 1023,
                 wb,
-                r.exposure.dgain,
+                r.ae.exposure.dgain,
                 calib::RGB_LOOK,
                 &mut out,
             );
@@ -741,8 +730,8 @@ fn engine_live(rest: &[&str]) -> Result<()> {
                 "t={:4.1}s no face ({:.0} ms) exp={} gain={}",
                 t0.elapsed().as_secs_f64(),
                 ms,
-                lp.exposure.exposure,
-                lp.exposure.gain
+                lp.ae.exposure.exposure,
+                lp.ae.exposure.gain
             );
             continue;
         };
@@ -756,7 +745,7 @@ fn engine_live(rest: &[&str]) -> Result<()> {
             t0.elapsed().as_secs_f64(), face.score, face.bbox[2], face.bbox[3], face.bbox[0], face.bbox[1], ms,
             sim_prev.map(|s| format!("{:.3}", s)).unwrap_or("-".into()),
             sim_first.map(|s| format!("{:.3}", s)).unwrap_or("-".into()),
-            lp.exposure.exposure, lp.exposure.gain, lp.metering.mean
+            lp.ae.exposure.exposure, lp.ae.exposure.gain, lp.ae.metering.mean
         );
         if first.is_none() {
             first = Some(e.clone());
@@ -866,8 +855,8 @@ fn capture_burst(
                 out.len() + 1,
                 face.score,
                 face.bbox[2],
-                lp.exposure.exposure,
-                lp.exposure.gain
+                lp.ae.exposure.exposure,
+                lp.ae.exposure.gain
             );
         }
         out.push(Sample {
@@ -1063,7 +1052,7 @@ fn liveness_capture(rest: &[&str]) -> Result<()> {
     }
     println!(
         "exposure settled at {} gain {} (face-box mean {:.2})",
-        lp.exposure.exposure, lp.exposure.gain, lp.metering.mean
+        lp.ae.exposure.exposure, lp.ae.exposure.gain, lp.ae.metering.mean
     );
     illum.set_pattern(0xaa)?;
     let t0 = Instant::now();
@@ -1193,15 +1182,15 @@ fn liveness_capture(rest: &[&str]) -> Result<()> {
             lit,
             unlit,
             &face,
-            lp.exposure.exposure,
-            lp.exposure.gain.max(16),
+            lp.ae.exposure.exposure,
+            lp.ae.exposure.gain.max(16),
         );
         let surround = fr.surround;
         let reflectance = fr.reflectance;
         let gn_r = glint_native(face.landmarks[0][0], face.landmarks[0][1]);
         let gn_l = glint_native(face.landmarks[1][0], face.landmarks[1][1]);
         pairs += 1;
-        println!("pair {:2} lit {:5.1} gain {:4.2} ratio_hp {:.4} diff_hp {:.4} glint {:.2}/{:.2} native {:.2}/{:.2} surround {:.3} refl {:.4} face {:.0}px exp {} verdict {:?}", pairs, lm, flash_gain, ratio_hp, diff_hp, glint_r, glint_l, gn_r, gn_l, surround, reflectance, bw, lp.exposure.exposure, fr.verdict());
+        println!("pair {:2} lit {:5.1} gain {:4.2} ratio_hp {:.4} diff_hp {:.4} glint {:.2}/{:.2} native {:.2}/{:.2} surround {:.3} refl {:.4} face {:.0}px exp {} verdict {:?}", pairs, lm, flash_gain, ratio_hp, diff_hp, glint_r, glint_l, gn_r, gn_l, surround, reflectance, bw, lp.ae.exposure.exposure, fr.verdict());
         csv += &format!(
             "{},{},{:.1},{:.1},{:.3},{:.4},{:.4},{:.2},{:.2},{:.2},{:.2},{:.3},{:.4},{:.0},{}\n",
             label,
@@ -1218,7 +1207,7 @@ fn liveness_capture(rest: &[&str]) -> Result<()> {
             surround,
             reflectance,
             bw,
-            lp.exposure.exposure
+            lp.ae.exposure.exposure
         );
         if pairs <= 3 {
             lit_c.write_pgm(save.join(format!("{}-{}-lit.pgm", label, pairs)))?;

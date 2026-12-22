@@ -234,13 +234,9 @@ impl IrCapture {
         }
         self.frames += 1;
         if self.ae_enabled {
-            let w = self
-                .window
-                .unwrap_or_else(|| Window::centre(self.frame.width, self.frame.height))
-                .clamp(self.frame.width, self.frame.height);
-            if let Some(next) = self.ae.observe(&self.frame.px, self.frame.width, w) {
-                self.cam.set_exposure(next)?;
-                self.ae.exposure = next;
+            let size = (self.frame.width, self.frame.height);
+            let set = |e| self.cam.set_exposure(e);
+            if let Some(next) = self.ae.track(&self.frame.px, size, self.window, set)? {
                 self.exposure = next;
             }
             self.metering = self.ae.metering;
