@@ -187,11 +187,7 @@ fn run(argv: &[&str]) -> Result<()> {
                 "yaw", "frames", "min", "mean", "max", "pass"
             );
             for (b, v) in &bins {
-                let n = v.len() as f32;
-                let mean = v.iter().sum::<f32>() / n;
-                let min = v.iter().cloned().fold(1.0, f32::min);
-                let max = v.iter().cloned().fold(-1.0, f32::max);
-                let pass = v.iter().filter(|s| **s >= threshold).count() as f32 / n * 100.0;
+                let (mean, min, max, pass) = bin_stats(v, threshold);
                 println!(
                     "{:>6.1} {:>6} {:>6.3} {:>6.3} {:>6.3} {:>4.0}%",
                     *b as f32 / 10.0,
@@ -214,10 +210,7 @@ fn run(argv: &[&str]) -> Result<()> {
                 "npitch", "frames", "min", "mean", "pass"
             );
             for (b, v) in &pbins {
-                let n = v.len() as f32;
-                let mean = v.iter().sum::<f32>() / n;
-                let min = v.iter().cloned().fold(1.0, f32::min);
-                let pass = v.iter().filter(|s| **s >= threshold).count() as f32 / n * 100.0;
+                let (mean, min, _, pass) = bin_stats(v, threshold);
                 println!(
                     "{:>6.1} {:>6} {:>6.3} {:>6.3} {:>4.0}%",
                     *b as f32 / 10.0,
@@ -239,10 +232,7 @@ fn run(argv: &[&str]) -> Result<()> {
                 "roll", "frames", "min", "mean", "pass"
             );
             for (b, v) in &rbins {
-                let n = v.len() as f32;
-                let mean = v.iter().sum::<f32>() / n;
-                let min = v.iter().cloned().fold(1.0, f32::min);
-                let pass = v.iter().filter(|s| **s >= threshold).count() as f32 / n * 100.0;
+                let (mean, min, _, pass) = bin_stats(v, threshold);
                 println!(
                     "{:>6} {:>6} {:>6.3} {:>6.3} {:>4.0}%",
                     b,
@@ -312,6 +302,17 @@ fn run(argv: &[&str]) -> Result<()> {
         ["verify", rest @ ..] => verify(rest),
         _ => bail!("{}", NOT_A_DEV_COMMAND),
     }
+}
+
+/// The mean, lowest and highest score of a sweep's bin, and the percentage
+/// of its frames at or over `threshold`.
+fn bin_stats(scores: &[f32], threshold: f32) -> (f32, f32, f32, f32) {
+    let n = scores.len() as f32;
+    let mean = scores.iter().sum::<f32>() / n;
+    let min = scores.iter().cloned().fold(1.0, f32::min);
+    let max = scores.iter().cloned().fold(-1.0, f32::max);
+    let pass = scores.iter().filter(|s| **s >= threshold).count() as f32 / n * 100.0;
+    (mean, min, max, pass)
 }
 
 struct Loop {
