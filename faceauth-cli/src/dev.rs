@@ -478,22 +478,12 @@ fn cam_test(rest: &[&str]) -> Result<()> {
             }
         }
         if ir_loop.frames % 15 == 0 && ir_loop.frame.width > 0 {
-            ir_black = calib::percentile(&ir_loop.frame.px, 7, 0.005);
-            ir_white = calib::percentile(&ir_loop.frame.px, 7, 0.995);
+            (ir_black, ir_white) = stretch_points(&ir_loop.frame.px);
         }
         if let Some(r) = rgb_loop.as_mut() {
             if r.frames % 15 == 0 && r.frame.width > 0 {
                 rgb_black = calib::percentile(&r.frame.px, 13, 0.005);
-                let n = (r.frame.width / 2) * (r.frame.height / 2);
-                rgb_reduced.resize(n, [0.0; 3]);
-                bayer_reduce(
-                    &r.frame.px,
-                    r.frame.width,
-                    r.frame.height,
-                    BayerOrder::Bggr,
-                    rgb_black,
-                    &mut rgb_reduced,
-                );
+                reduce_rgb(&r.frame, rgb_black, &mut rgb_reduced);
                 wb.update(&rgb_reduced, 1023.0 - rgb_black as f64);
             }
         }
@@ -542,16 +532,7 @@ fn cam_test(rest: &[&str]) -> Result<()> {
         write_pgm(&dir.join("ir.pgm"), f.width, f.height, &grey)?;
         if let Some(r) = &rgb_loop {
             let (w2, h2) = (r.frame.width / 2, r.frame.height / 2 - 1);
-            let n = (r.frame.width / 2) * (r.frame.height / 2);
-            rgb_reduced.resize(n, [0.0; 3]);
-            bayer_reduce(
-                &r.frame.px,
-                r.frame.width,
-                r.frame.height,
-                BayerOrder::Bggr,
-                rgb_black,
-                &mut rgb_reduced,
-            );
+            reduce_rgb(&r.frame, rgb_black, &mut rgb_reduced);
             let mut out = vec![[0u8; 3]; w2 * h2];
             calib::rgb_to_rgb8(
                 &rgb_reduced[..w2 * h2],
@@ -574,6 +555,34 @@ fn cam_test(rest: &[&str]) -> Result<()> {
         r.cam.stop()?;
     }
     Ok(())
+}
+
+/// The IR frame's black and white points for the 8-bit stretch.
+fn stretch_points(px: &[u16]) -> (u16, u16) {
+    (
+        calib::percentile(px, 7, 0.005),
+        calib::percentile(px, 7, 0.995),
+    )
+}
+
+/// A raw IR frame as the engine takes it: stretched to 8 bits with no look
+/// of its own, and turned upright.
+fn upright_grey(f: &Frame, black: u16, white: u16) -> faceauth_engine::Grey {
+    let neutral = calib::IrLook {
+        dgain: 1.0,
+        brightness: 0.0,
+        contrast: 1.0,
+    };
+    let mut g8 = faceauth_engine::Grey::new(f.width, f.height);
+    calib::ir_to_grey8(&f.px, black, white, neutral, &mut g8.data);
+    // Reference IR sensor mounting: transpose plus both flips brings the face upright.
+    g8.oriented(true, true, true)
+}
+
+/// The reference RGB sensor's frame, one colour per Bayer block.
+fn reduce_rgb(f: &Frame, black: u16, out: &mut Vec<[f32; 3]>) {
+    out.resize((f.width / 2) * (f.height / 2), [0.0; 3]);
+    bayer_reduce(&f.px, f.width, f.height, BayerOrder::Bggr, black, out);
 }
 
 fn write_pgm(path: &PathBuf, w: usize, h: usize, data: &[u8]) -> Result<()> {
@@ -706,27 +715,18 @@ fn engine_live(rest: &[&str]) -> Result<()> {
     let mut n = 0usize;
     let mut sum_ms = 0f64;
     let mut best_crop: Option<(f32, Grey)> = None;
-    let neutral = calib::IrLook {
-        dgain: 1.0,
-        brightness: 0.0,
-        contrast: 1.0,
-    };
     while t0.elapsed() < Duration::from_secs(seconds) {
         if !lp.tick()? {
             continue;
         }
         if lp.frames % 15 == 0 {
-            black = calib::percentile(&lp.frame.px, 7, 0.005);
-            white = calib::percentile(&lp.frame.px, 7, 0.995);
+            (black, white) = stretch_points(&lp.frame.px);
         }
         if lp.frames % 5 != 0 {
             continue;
         }
         let f = &lp.frame;
-        let mut g8 = Grey::new(f.width, f.height);
-        calib::ir_to_grey8(&f.px, black, white, neutral, &mut g8.data);
-        // Reference IR sensor mounting: transpose plus both flips brings the face upright.
-        let img = g8.oriented(true, true, true);
+        let img = upright_grey(f, black, white);
         let t = Instant::now();
         let faces = p.analyse(&img, 0.5, 1)?;
         let ms = t.elapsed().as_secs_f64() * 1e3;
@@ -829,7 +829,6 @@ fn capture_burst(
     quiet: bool,
     spacing_ms: u64,
 ) -> Result<Vec<Sample>> {
-    use faceauth_engine::Grey;
     let g = faceauth_camera::ipu3::probe()?.ok_or_else(|| anyhow!("no IPU3 graph"))?;
     let ir = g.ir_sensor().ok_or_else(|| anyhow!("no IR sensor"))?;
     let (iw, ih) = g.configure(ir, None)?;
@@ -848,11 +847,6 @@ fn capture_burst(
     }
     let t0 = Instant::now();
     let (mut black, mut white) = (0u16, 1023u16);
-    let neutral = calib::IrLook {
-        dgain: 1.0,
-        brightness: 0.0,
-        contrast: 1.0,
-    };
     let mut out: Vec<Sample> = Vec::new();
     let mut seen = 0usize;
     let mut last_sample = Instant::now();
@@ -861,17 +855,14 @@ fn capture_burst(
             continue;
         }
         if lp.frames % 15 == 0 {
-            black = calib::percentile(&lp.frame.px, 7, 0.005);
-            white = calib::percentile(&lp.frame.px, 7, 0.995);
+            (black, white) = stretch_points(&lp.frame.px);
         }
         // Let the exposure settle for the first second, then sample every third frame.
         if t0.elapsed() < Duration::from_millis(1000) || lp.frames % 3 != 0 {
             continue;
         }
         let f = &lp.frame;
-        let mut g8 = Grey::new(f.width, f.height);
-        calib::ir_to_grey8(&f.px, black, white, neutral, &mut g8.data);
-        let img = g8.oriented(true, true, true);
+        let img = upright_grey(f, black, white);
         let faces = p.analyse(&img, min_score, 1)?;
         let Some(face) = faces.first() else { continue };
         seen += 1;
@@ -1090,19 +1081,12 @@ fn liveness_capture(rest: &[&str]) -> Result<()> {
     )?;
     illum.set(true)?;
     let settle = Instant::now();
-    let neutral = calib::IrLook {
-        dgain: 1.0,
-        brightness: 0.0,
-        contrast: 1.0,
-    };
     while settle.elapsed() < Duration::from_millis(5000) {
         if !lp.tick()? || lp.frames % 5 != 0 {
             continue;
         }
         let f = &lp.frame;
-        let mut g8 = Grey::new(f.width, f.height);
-        calib::ir_to_grey8(&f.px, 0, 1023, neutral, &mut g8.data);
-        let img = g8.oriented(true, true, true);
+        let img = upright_grey(f, 0, 1023);
         if let Some(face) = p
             .detector
             .detect(&img, 0.5)?
@@ -1328,5 +1312,41 @@ fn dev_store(dir: &str) -> Result<faceauth_daemon::store::Store> {
         Store::open(dir)
     } else {
         Store::open_with(dir, Sealing::Plain("development store, not root".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(width: usize, height: usize, px: &[u16]) -> Frame {
+        let mut f = Frame::new(width, height);
+        f.px.copy_from_slice(px);
+        f
+    }
+
+    #[test]
+    fn the_stretch_points_read_every_seventh_pixel() {
+        let mut px = vec![1023u16; 300 * 7];
+        for (i, v) in px.iter_mut().step_by(7).enumerate() {
+            *v = 10 + i as u16;
+        }
+        assert_eq!(stretch_points(&px), (10, 307));
+    }
+
+    #[test]
+    fn an_ir_frame_is_stretched_and_turned_upright() {
+        let f = frame(3, 2, &[0, 250, 500, 750, 1000, 625]);
+        let g = upright_grey(&f, 0, 1000);
+        assert_eq!((g.width, g.height), (2, 3));
+        assert_eq!(g.data, [159, 128, 255, 64, 191, 0]);
+    }
+
+    #[test]
+    fn an_rgb_frame_reduces_to_one_colour_per_block() {
+        let f = frame(4, 2, &[100, 60, 200, 70, 80, 300, 90, 400]);
+        let mut out = vec![[9.0; 3]; 5];
+        reduce_rgb(&f, 10, &mut out);
+        assert_eq!(out, [[290.0, 60.0, 90.0], [390.0, 70.0, 190.0]]);
     }
 }
