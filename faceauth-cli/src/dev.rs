@@ -10,7 +10,7 @@
 
 use super::args::values_given;
 use super::*;
-use faceauth_camera::calib::{self, Exposure, Window};
+use faceauth_camera::calib::{self, metering_window, Exposure, Window};
 use faceauth_camera::unpack::{bayer_reduce, BayerOrder};
 use faceauth_camera::{Camera, Frame, Illuminator};
 use std::io::Write;
@@ -557,6 +557,10 @@ fn cam_test(rest: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// The reference IR sensor's mounting: transpose plus both flips brings the
+/// face upright.
+const UPRIGHT: [bool; 3] = [true; 3];
+
 /// The IR frame's black and white points for the 8-bit stretch.
 fn stretch_points(px: &[u16]) -> (u16, u16) {
     (
@@ -575,8 +579,8 @@ fn upright_grey(f: &Frame, black: u16, white: u16) -> faceauth_engine::Grey {
     };
     let mut g8 = faceauth_engine::Grey::new(f.width, f.height);
     calib::ir_to_grey8(&f.px, black, white, neutral, &mut g8.data);
-    // Reference IR sensor mounting: transpose plus both flips brings the face upright.
-    g8.oriented(true, true, true)
+    let [transpose, flip_x, flip_y] = UPRIGHT;
+    g8.oriented(transpose, flip_x, flip_y)
 }
 
 /// The reference RGB sensor's frame, one colour per Bayer block.
@@ -742,28 +746,8 @@ fn engine_live(rest: &[&str]) -> Result<()> {
             );
             continue;
         };
-        // Meter on the face: map the oriented-frame box back to raw sensor coordinates
-        // (orientation was transpose + both flips: raw x = W-1-oy, raw y = H-1-ox).
-        {
-            let (rw, rh) = (f.width as f32, f.height as f32);
-            let [bx, by, bw, bh] = face.bbox;
-            let (ox0, oy0, ox1, oy1) = (
-                bx.max(0.0),
-                by.max(0.0),
-                (bx + bw).max(0.0),
-                (by + bh).max(0.0),
-            );
-            let x0 = (rw - 1.0 - oy1).max(0.0) as usize;
-            let x1 = (rw - 1.0 - oy0).max(0.0) as usize;
-            let y0 = (rh - 1.0 - ox1).max(0.0) as usize;
-            let y1 = (rh - 1.0 - ox0).max(0.0) as usize;
-            lp.window = Some(Window {
-                x0,
-                y0,
-                x1: x1.max(x0 + 1),
-                y1: y1.max(y0 + 1),
-            });
-        }
+        // Meter on the face.
+        lp.window = Some(metering_window(face.bbox, f.width, f.height, UPRIGHT));
         let e = face.embedding.clone().unwrap();
         let sim_prev = last.as_ref().map(|l| faceauth_engine::cosine(l, &e));
         let sim_first = first.as_ref().map(|l| faceauth_engine::cosine(l, &e));
@@ -866,26 +850,7 @@ fn capture_burst(
         let faces = p.analyse(&img, min_score, 1)?;
         let Some(face) = faces.first() else { continue };
         seen += 1;
-        {
-            let (rw, rh) = (f.width as f32, f.height as f32);
-            let [bx, by, bw, bh] = face.bbox;
-            let (ox0, oy0, ox1, oy1) = (
-                bx.max(0.0),
-                by.max(0.0),
-                (bx + bw).max(0.0),
-                (by + bh).max(0.0),
-            );
-            let x0 = (rw - 1.0 - oy1).max(0.0) as usize;
-            let x1 = (rw - 1.0 - oy0).max(0.0) as usize;
-            let y0 = (rh - 1.0 - ox1).max(0.0) as usize;
-            let y1 = (rh - 1.0 - ox0).max(0.0) as usize;
-            lp.window = Some(Window {
-                x0,
-                y0,
-                x1: x1.max(x0 + 1),
-                y1: y1.max(y0 + 1),
-            });
-        }
+        lp.window = Some(metering_window(face.bbox, f.width, f.height, UPRIGHT));
         // Skip frames before the face-box metering has had a chance to act, and
         // space samples out so an enrolment covers different poses.
         if seen <= 2
@@ -1093,24 +1058,7 @@ fn liveness_capture(rest: &[&str]) -> Result<()> {
             .into_iter()
             .max_by(|a, b| a.score.total_cmp(&b.score))
         {
-            let (rw, rh) = (f.width as f32, f.height as f32);
-            let [bx, by, bw, bh] = face.bbox;
-            let (ox0, oy0, ox1, oy1) = (
-                bx.max(0.0),
-                by.max(0.0),
-                (bx + bw).max(0.0),
-                (by + bh).max(0.0),
-            );
-            let x0 = (rw - 1.0 - oy1).max(0.0) as usize;
-            let x1 = (rw - 1.0 - oy0).max(0.0) as usize;
-            let y0 = (rh - 1.0 - ox1).max(0.0) as usize;
-            let y1 = (rh - 1.0 - ox0).max(0.0) as usize;
-            lp.window = Some(Window {
-                x0,
-                y0,
-                x1: x1.max(x0 + 1),
-                y1: y1.max(y0 + 1),
-            });
+            lp.window = Some(metering_window(face.bbox, f.width, f.height, UPRIGHT));
         }
     }
     println!(

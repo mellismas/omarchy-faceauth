@@ -4,7 +4,7 @@
 
 use crate::config::Config;
 use anyhow::{anyhow, Context, Result};
-use faceauth_camera::calib::{AutoExposure, Exposure, Metering, Window};
+use faceauth_camera::calib::{metering_window, AutoExposure, Exposure, Metering, Window};
 use faceauth_camera::{Camera, Frame, Illuminator};
 use faceauth_engine::{Face, Grey};
 use std::path::Path;
@@ -272,49 +272,6 @@ impl IrCapture {
         }
         self.cam.stop()
     }
-}
-
-/// The raw-frame window under a face box given in oriented coordinates:
-/// the orientation (transpose, flip x, flip y) is undone on the box's two
-/// corners and the result normalised to a non-empty rectangle inside the
-/// raw frame of `raw_w` x `raw_h`.
-fn metering_window(bbox: [f32; 4], raw_w: usize, raw_h: usize, orientation: [bool; 3]) -> Window {
-    let (rw, rh) = (raw_w as f32, raw_h as f32);
-    let [bx, by, bw, bh] = bbox;
-    let (ox0, oy0, ox1, oy1) = (
-        bx.max(0.0),
-        by.max(0.0),
-        (bx + bw).max(0.0),
-        (by + bh).max(0.0),
-    );
-    let [t, fx, fy] = orientation;
-    // Undo the orientation: oriented (ox, oy) came from raw (x, y).
-    let back = |ox: f32, oy: f32| -> (f32, f32) {
-        let (ow, oh) = if t { (rh, rw) } else { (rw, rh) };
-        let (mut x, mut y) = (ox, oy);
-        if fx {
-            x = ow - 1.0 - x;
-        }
-        if fy {
-            y = oh - 1.0 - y;
-        }
-        if t {
-            (y, x)
-        } else {
-            (x, y)
-        }
-    };
-    let (ax, ay) = back(ox0, oy0);
-    let (bx2, by2) = back(ox1, oy1);
-    let (x0, x1) = (ax.min(bx2).max(0.0) as usize, ax.max(bx2).max(0.0) as usize);
-    let (y0, y1) = (ay.min(by2).max(0.0) as usize, ay.max(by2).max(0.0) as usize);
-    Window {
-        x0,
-        y0,
-        x1: x1.max(x0 + 1),
-        y1: y1.max(y0 + 1),
-    }
-    .clamp(raw_w, raw_h)
 }
 
 #[cfg(test)]
