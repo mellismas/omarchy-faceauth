@@ -7,14 +7,15 @@
 //! ```
 
 use faceauth_camera::sys::{V4L2_PIX_FMT_GREY, V4L2_PIX_FMT_YUYV};
-use faceauth_camera::v4l2::VideoDevice;
+use faceauth_camera::v4l2::{Controls, VideoDevice};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// The node itself, not a link to it: `/proc/self/maps` names the node.
 fn node(var: &str) -> PathBuf {
-    std::env::var_os(var)
-        .unwrap_or_else(|| panic!("set {var} to a capture node"))
-        .into()
+    let path = std::env::var_os(var).unwrap_or_else(|| panic!("set {var} to a capture node"));
+    std::fs::canonicalize(path).unwrap_or_else(|e| panic!("{var}: {e}"))
 }
 
 fn open(node: &Path) -> VideoDevice {
@@ -48,6 +49,25 @@ fn driver_buffers_mapped(node: &Path) -> usize {
     let maps = std::fs::read_to_string("/proc/self/maps").expect("read the mappings");
     let node = node.to_str().expect("a plain path");
     maps.lines().filter(|l| l.ends_with(node)).count()
+}
+
+/// This process's locked memory, in kB.
+fn locked_kb() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").expect("read the status");
+    let line = status.lines().find_map(|l| l.strip_prefix("VmLck:"));
+    let kb = line.and_then(|l| l.trim().strip_suffix(" kB"));
+    kb.expect("a VmLck line").parse().expect("a number")
+}
+
+/// Does this process still hold a picture at `address`? Read through the
+/// kernel, because the memory may be unmapped by now, into a buffer that was
+/// there before, because a new one could take its place.
+fn holds_a_picture(address: u64, bytes: &mut [u8]) -> bool {
+    let memory = std::fs::File::open("/proc/self/mem").expect("open the memory");
+    match memory.read_exact_at(bytes, address) {
+        Ok(()) => bytes.iter().any(|b| *b != 0),
+        Err(_) => false,
+    }
 }
 
 /// Issue #67: a look must not make the driver allocate frame buffers, since
@@ -90,4 +110,86 @@ fn a_camera_without_user_memory_uses_its_own_buffers() {
         read_frames(&mut dev);
     }
     assert_eq!(driver_buffers_mapped(&node), 0, "buffers left mapped");
+}
+
+/// A look leaves no picture behind, also when the camera is unplugged in the
+/// middle of it. That look's memory is then given up, not used again.
+#[test]
+#[ignore = "needs a vivid capture node in FACEAUTH_TEST_VIVID"]
+fn an_unplugged_camera_leaves_no_picture_and_no_extra_memory() {
+    let node = node("FACEAUTH_TEST_VIVID");
+    for unplug in [false, true, true, true, false] {
+        let mut dev = open(&node);
+        dev.request_buffers(6).expect("buffers");
+        read_frames(&mut dev);
+        let frame = dev.next_frame(Duration::from_secs(5)).expect("dequeue");
+        let frame = frame.expect("a frame in time");
+        let address = frame.data().as_ptr() as u64;
+        let mut bytes = vec![0; frame.data().len()];
+        assert!(
+            holds_a_picture(address, &mut bytes),
+            "no picture to look for"
+        );
+        drop(frame);
+        let in_use = locked_kb();
+        assert_ne!(in_use, 0, "the frame memory is not locked");
+        if unplug {
+            let controls = Controls::open(&node).expect("open the controls");
+            let disconnect = controls.find("disconnect").expect("list the controls");
+            let id = disconnect.expect("vivid's Disconnect control").id;
+            controls.set(id, 1).expect("unplug the camera");
+        }
+        drop(dev);
+        assert!(
+            !holds_a_picture(address, &mut bytes),
+            "unplugged {unplug}: the last picture is still in memory"
+        );
+        let kept = if unplug { 0 } else { in_use };
+        assert_eq!(locked_kb(), kept, "unplugged {unplug}: memory kept, in kB");
+    }
+}
+
+/// A look cut off by the machine going to sleep ends cleanly after it wakes:
+/// no picture stays behind, and the next look works in the same memory.
+///
+/// This really puts the machine to sleep, for about three seconds, and needs
+/// root. Run it in an emulator.
+#[test]
+#[ignore = "sleeps the machine; needs FACEAUTH_TEST_SLEEP (a state in /sys/power/state) and FACEAUTH_TEST_VIDEO"]
+fn a_look_interrupted_by_sleep_ends_cleanly() {
+    let state = std::env::var("FACEAUTH_TEST_SLEEP").expect("a state in /sys/power/state");
+    let node = node("FACEAUTH_TEST_VIDEO");
+    for _ in 0..2 {
+        let mut dev = open(&node);
+        dev.request_buffers(6).expect("buffers");
+        read_frames(&mut dev);
+        let frame = dev.next_frame(Duration::from_secs(5)).expect("dequeue");
+        let frame = frame.expect("a frame in time");
+        let address = frame.data().as_ptr() as u64;
+        let mut bytes = vec![0; frame.data().len()];
+        drop(frame);
+        let in_use = locked_kb();
+        assert_ne!(in_use, 0, "the frame memory is not locked");
+
+        let alarm = "/sys/class/rtc/rtc0/wakealarm";
+        std::fs::write(alarm, "0").expect("clear the alarm");
+        std::fs::write(alarm, "+3").expect("set the alarm");
+        // Returns once the machine is awake again.
+        std::fs::write("/sys/power/state", &state).expect("sleep");
+
+        // The camera may have stopped for good or carried on. Neither may hang.
+        let after = dev.next_frame(Duration::from_secs(5));
+        println!("first frame after waking: {:?}", after.map(|f| f.is_some()));
+        drop(dev);
+        assert!(
+            !holds_a_picture(address, &mut bytes),
+            "the last picture is still in memory"
+        );
+        assert_eq!(locked_kb(), in_use, "memory kept, in kB");
+    }
+    read_frames(&mut {
+        let mut dev = open(&node);
+        dev.request_buffers(6).expect("buffers");
+        dev
+    });
 }

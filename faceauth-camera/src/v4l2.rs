@@ -4,7 +4,7 @@
 //! V4L2 node and the struct is the one the ioctl number names. The SAFETY
 //! lines below say what else, if anything, a call relies on.
 
-use crate::frames::{self, FrameMemory};
+use crate::frames::{self, Lent};
 use crate::sys::*;
 use anyhow::{anyhow, bail, Context, Result};
 use nix::errno::Errno;
@@ -15,6 +15,7 @@ use std::num::NonZeroUsize;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::Once;
 use std::time::Duration;
 
 /// A capture format as the node reports it after `S_FMT`.
@@ -45,9 +46,11 @@ pub struct VideoDevice {
     /// driver's.
     memory: u32,
     buffers: Vec<Buffer>,
-    /// The reserved memory `buffers` points into, while it is borrowed.
-    lent: Option<FrameMemory>,
     streaming: bool,
+    /// The reserved memory `buffers` points into, while it is borrowed. Stays
+    /// below `file`: fields drop in this order, and only a closed camera has
+    /// certainly let go of the memory, one unplugged during a look included.
+    lent: Option<Lent>,
 }
 
 /// One dequeued frame. Re-queued on drop.
@@ -241,10 +244,13 @@ impl VideoDevice {
             // The driver has no such mode. Any other error, a busy camera
             // among them, ends this look.
             Err(Errno::EINVAL) => {
-                log::debug!(
-                    "{}: no user memory; the driver allocates its buffers",
-                    self.path.display()
-                );
+                static TOLD: Once = Once::new();
+                TOLD.call_once(|| {
+                    log::info!(
+                        "{}: no user memory, so the driver allocates frame buffers for every look",
+                        self.path.display()
+                    )
+                });
                 let n = self
                     .ask_for_buffers(count, V4L2_MEMORY_MMAP)
                     .context("REQBUFS")?;
@@ -262,7 +268,7 @@ impl VideoDevice {
         Ok(granted as usize)
     }
 
-    /// `REQBUFS`: how many buffers the driver granted. None releases them.
+    /// `REQBUFS`: how many buffers the driver granted.
     fn ask_for_buffers(&mut self, count: u32, memory: u32) -> nix::Result<u32> {
         let mut r = v4l2_requestbuffers {
             count,
@@ -366,7 +372,7 @@ impl VideoDevice {
             b.length = 1;
         }
         // SAFETY: as in `query_buffer`. Reserved memory queued here stays
-        // mapped until the driver has let go of it (`Drop`).
+        // mapped until the camera is closed (`lent`).
         unsafe { vidioc_qbuf(self.file.as_raw_fd(), &mut b) }.context("QBUF")?;
         Ok(())
     }
@@ -471,27 +477,15 @@ pub fn buffer_is_usable(flags: u32, bytesused: usize) -> bool {
     flags & V4L2_BUF_FLAG_ERROR == 0 && bytesused > 0
 }
 
-impl VideoDevice {}
-
 impl Drop for VideoDevice {
     fn drop(&mut self) {
         let stopped = self.stream_off();
-        if let Some(memory) = self.lent.take() {
-            // The next look may write to this memory only once the driver has
-            // let go of it.
-            let released = stopped.and_then(|_| {
-                self.ask_for_buffers(0, V4L2_MEMORY_USERPTR)
-                    .context("release the buffers")
-            });
-            match released {
-                Ok(_) => frames::give_back(memory),
-                Err(e) => {
-                    log::warn!(
-                        "{}: frame memory left with the driver: {e:#}",
-                        self.path.display()
-                    );
-                    std::mem::forget(memory);
-                }
+        if let Some(lent) = &mut self.lent {
+            // An unplugged camera refuses to stop. Closing it ends the look
+            // all the same, but the next look gets fresh memory.
+            if let Err(e) = stopped {
+                log::warn!("{}: {e:#}", self.path.display());
+                lent.retire();
             }
             return;
         }

@@ -30,7 +30,7 @@ fn layout(count: usize, size: usize) -> Result<(usize, NonZeroUsize)> {
 
 /// Room for a camera's frames in this process's own memory.
 #[derive(Debug)]
-pub(crate) struct FrameMemory {
+struct FrameMemory {
     start: NonNull<libc::c_void>,
     len: NonZeroUsize,
     stride: usize,
@@ -69,7 +69,7 @@ impl FrameMemory {
     }
 
     /// Where frame `index` starts.
-    pub(crate) fn frame(&self, index: usize) -> Option<NonNull<libc::c_void>> {
+    fn frame(&self, index: usize) -> Option<NonNull<libc::c_void>> {
         let offset = index.checked_mul(self.stride)?;
         if offset.checked_add(self.stride)? > self.len.get() {
             return None;
@@ -136,15 +136,42 @@ pub fn reserve(count: usize, size: usize) -> Result<()> {
     Ok(())
 }
 
-/// Memory for `count` frames of `size` bytes, taken out of the reserve.
-pub(crate) fn lend(count: usize, size: usize) -> Result<FrameMemory> {
-    RESERVE.lend(count, size)
+/// Reserved memory on loan, wiped on drop. The camera must be closed by then,
+/// so that the driver writes nothing more to it.
+pub(crate) struct Lent {
+    memory: Option<FrameMemory>,
+    reusable: bool,
 }
 
-/// Return memory from `lend`. The camera must have let go of it: a driver
-/// that still holds it could write into the next look.
-pub(crate) fn give_back(memory: FrameMemory) {
-    RESERVE.give_back(memory);
+impl Lent {
+    /// Where frame `index` starts.
+    pub(crate) fn frame(&self, index: usize) -> Option<NonNull<libc::c_void>> {
+        self.memory.as_ref()?.frame(index)
+    }
+
+    /// Unmap the memory after wiping it instead of lending it again, because
+    /// the camera did not confirm that it stopped.
+    pub(crate) fn retire(&mut self) {
+        self.reusable = false;
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        match self.memory.take() {
+            Some(memory) if self.reusable => RESERVE.give_back(memory),
+            Some(mut memory) => memory.clear(),
+            None => {}
+        }
+    }
+}
+
+/// Memory for `count` frames of `size` bytes, taken out of the reserve.
+pub(crate) fn lend(count: usize, size: usize) -> Result<Lent> {
+    Ok(Lent {
+        memory: Some(RESERVE.lend(count, size)?),
+        reusable: true,
+    })
 }
 
 #[cfg(test)]
