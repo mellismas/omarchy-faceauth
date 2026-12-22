@@ -86,30 +86,10 @@ fn main() -> Result<()> {
                     user
                 );
                 let o = faceauth_daemon::server::enrol_session(&socket, &user, label, start_at)?;
-                return match &o {
-                    faceauth_daemon::auth::Outcome::Enrolled {
-                        added,
-                        total,
-                        consistency_min,
-                        consistency_mean,
-                        path,
-                    } => {
-                        println!("Saved {} templates ({} new) to {}", total, added, path);
-                        println!(
-                            "Template self-consistency (pairwise cosine): min {:.3} mean {:.3}",
-                            consistency_min, consistency_mean
-                        );
-                        println!("{}", at_rest_note(path));
-                        Ok(())
-                    }
-                    faceauth_daemon::auth::Outcome::Error { message } => {
-                        Err(anyhow!("enrolment failed: {}", message))
-                    }
-                    other => Err(anyhow!(
-                        "enrolment failed: {}",
-                        serde_json::to_string(other)?
-                    )),
-                };
+                if let faceauth_daemon::auth::Outcome::Error { message } = &o {
+                    bail!("enrolment failed: {}", message);
+                }
+                return report_enrolled(&o);
             }
             let seconds: f32 = opt(rest, "--seconds").unwrap_or("12").parse()?;
             let count: usize = opt(rest, "--count").unwrap_or("10").parse()?;
@@ -118,24 +98,7 @@ fn main() -> Result<()> {
                 user, seconds as u32
             );
             let o = faceauth_daemon::server::enroll(&socket, &user, label, seconds, count, None)?;
-            match &o {
-                faceauth_daemon::auth::Outcome::Enrolled {
-                    added,
-                    total,
-                    consistency_min,
-                    consistency_mean,
-                    path,
-                } => {
-                    println!("Saved {} templates ({} new) to {}", total, added, path);
-                    println!(
-                        "Template self-consistency (pairwise cosine): min {:.3} mean {:.3}",
-                        consistency_min, consistency_mean
-                    );
-                    println!("{}", at_rest_note(path));
-                    Ok(())
-                }
-                other => bail!("enrolment failed: {}", serde_json::to_string(other)?),
-            }
+            report_enrolled(&o)
         }
         ["templates", "delete", rest @ ..] => {
             let (socket, user) = socket_and_user(rest)?;
@@ -430,6 +393,28 @@ fn socket_and_user(rest: &[&str]) -> Result<(PathBuf, String)> {
     only_flags(rest, &["--socket", "--user"])?;
     let socket = PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
     Ok((socket, user_arg(rest)?))
+}
+
+/// Print what an enrolment saved; any other answer is the error, whole.
+fn report_enrolled(o: &faceauth_daemon::auth::Outcome) -> Result<()> {
+    match o {
+        faceauth_daemon::auth::Outcome::Enrolled {
+            added,
+            total,
+            consistency_min,
+            consistency_mean,
+            path,
+        } => {
+            println!("Saved {} templates ({} new) to {}", total, added, path);
+            println!(
+                "Template self-consistency (pairwise cosine): min {:.3} mean {:.3}",
+                consistency_min, consistency_mean
+            );
+            println!("{}", at_rest_note(path));
+            Ok(())
+        }
+        other => bail!("enrolment failed: {}", serde_json::to_string(other)?),
+    }
 }
 
 extern "C" {
