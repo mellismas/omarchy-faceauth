@@ -103,6 +103,11 @@ one line per frame in the same format, so a live misfire drops straight
 into a test. Whenever a gesture misfires live, pull the recording, add it
 with a one-line label, and let the suite fail before you touch a detector.
 
+The camera tests (`faceauth-camera/tests/streaming.rs`) take real looks, so
+they are ignored unless asked for, and they need a camera nothing else is
+using. The kernel's virtual camera, `vivid`, will do. The file's header gives
+the command. On a kernel driver without user memory, use the second test.
+
 ## The consent lane, step by step
 
 What the daemon does between a `sudo` and its approval, in the order the
@@ -447,6 +452,15 @@ because the hardened unit has an empty capability set and a PAM session
 opened from inside the sandbox fails. A transient test unit must never be
 given `RuntimeDirectory=faceauth`: systemd removes that directory when the
 unit exits and takes the live socket with it.
+
+**Frame memory.** The daemon sets aside the memory for six camera frames
+(2.3 MB) when it starts, locks it, and lends it to the camera for each look
+(`V4L2_MEMORY_USERPTR`). Asking the driver for buffers on every look made the
+kernel find blocks of up to hundreds of kilobytes each time; with free memory
+in smaller pieces it killed other programs to make room (issue #67). The
+camera itself is still closed between looks, so other programs can use it,
+and the memory is wiped after each one. A driver that can't write to a
+program's memory gets its own buffers, as before.
 
 ## Conventions
 

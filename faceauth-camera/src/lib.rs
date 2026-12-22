@@ -11,6 +11,7 @@
 //! IR illuminator is a control on the IR sensor ([`Illuminator`]).
 
 pub mod calib;
+pub mod frames;
 pub mod ipu3;
 pub mod media;
 pub mod sys;

@@ -23,6 +23,9 @@ fn main() -> Result<()> {
         faceauth_daemon::config::STORE_DIR,
         faceauth_daemon::config::SOCKET
     );
+    if let Err(e) = faceauth_daemon::capture::reserve_frames() {
+        log::warn!("the first look will set aside its frame memory: {e:#}");
+    }
     let socket = std::path::PathBuf::from(faceauth_daemon::config::SOCKET);
     let presence = cfg.presence.clone();
     let authenticator = Authenticator::new(cfg)?;

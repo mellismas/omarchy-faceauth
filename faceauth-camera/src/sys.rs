@@ -20,6 +20,7 @@ use nix::{ioctl_read, ioctl_readwrite, ioctl_write_ptr};
 pub const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
 pub const V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
 pub const V4L2_MEMORY_MMAP: u32 = 1;
+pub const V4L2_MEMORY_USERPTR: u32 = 2;
 pub const V4L2_FIELD_NONE: u32 = 1;
 pub const V4L2_CAP_VIDEO_CAPTURE: u32 = 0x1;
 pub const V4L2_CAP_VIDEO_CAPTURE_MPLANE: u32 = 0x1000;
