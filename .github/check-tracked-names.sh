@@ -4,4 +4,4 @@
 # fails the check too.
 set -o pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 2
-git ls-files -z --full-name -- :/ | /usr/bin/python3 -I -B "$here/check_tracked_names.py"
+git ls-files -z --full-name -- :/ | /usr/bin/python3 -I -B "$here/check_tracked_names.py" "$@"

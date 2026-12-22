@@ -12,10 +12,11 @@ while IFS= read -r var; do unset "$var"; done < <(compgen -v GIT_)
 export GIT_CEILING_DIRECTORIES=$tmp
 fails=0
 
-# run WANT_CODE WANT_STDERR DESCRIPTION: run the check in the current folder.
+# run WANT_CODE WANT_STDERR DESCRIPTION [ARG...]: run the check in the current
+# folder, with these arguments.
 run() {
   local err code
-  err=$(bash "$check" 2>&1 >/dev/null)
+  err=$(bash "$check" "${@:4}" 2>&1 >/dev/null)
   code=$?
   if [[ $code == "$1" && $err == *"$2"* ]]; then
     echo "ok - $3"
@@ -38,6 +39,7 @@ repo() {
 
 cd -- "$here/.." || exit 1
 run 0 "" "this repository passes"
+run 2 "Usage" "an unexpected argument is refused" --bad-flag
 
 repo exact .gitleaks.toml sub/.gitattributes
 run 0 "" "the exact spellings pass"
