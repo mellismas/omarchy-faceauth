@@ -70,6 +70,51 @@ fn holds_a_picture(address: u64, bytes: &mut [u8]) -> bool {
     }
 }
 
+/// A look in progress whose newest picture is known to be in memory.
+struct Look {
+    dev: VideoDevice,
+    address: u64,
+    bytes: Vec<u8>,
+    locked_kb: u64,
+}
+
+impl Look {
+    fn start(node: &Path) -> Self {
+        let mut dev = open(node);
+        dev.request_buffers(6).expect("buffers");
+        read_frames(&mut dev);
+        let frame = dev.next_frame(Duration::from_secs(5)).expect("dequeue");
+        let frame = frame.expect("a frame in time");
+        let address = frame.data().as_ptr() as u64;
+        let mut bytes = vec![0; frame.data().len()];
+        assert!(
+            holds_a_picture(address, &mut bytes),
+            "no picture to look for"
+        );
+        drop(frame);
+        let locked_kb = locked_kb();
+        assert_ne!(locked_kb, 0, "the frame memory is not locked");
+        Look {
+            dev,
+            address,
+            bytes,
+            locked_kb,
+        }
+    }
+
+    /// Ends the look: its picture must be gone, and `keeps` says whether its
+    /// memory stays for the next look.
+    fn end(mut self, keeps: bool, when: &str) {
+        drop(self.dev);
+        assert!(
+            !holds_a_picture(self.address, &mut self.bytes),
+            "{when}: the last picture is still in memory"
+        );
+        let kept = if keeps { self.locked_kb } else { 0 };
+        assert_eq!(locked_kb(), kept, "{when}: memory kept, in kB");
+    }
+}
+
 /// Issue #67: a look must not make the driver allocate frame buffers, since
 /// that request can make the kernel kill another program. The camera is free
 /// for another program between looks, a look that finds it busy fails, and
@@ -119,33 +164,14 @@ fn a_camera_without_user_memory_uses_its_own_buffers() {
 fn an_unplugged_camera_leaves_no_picture_and_no_extra_memory() {
     let node = node("FACEAUTH_TEST_VIVID");
     for unplug in [false, true, true, true, false] {
-        let mut dev = open(&node);
-        dev.request_buffers(6).expect("buffers");
-        read_frames(&mut dev);
-        let frame = dev.next_frame(Duration::from_secs(5)).expect("dequeue");
-        let frame = frame.expect("a frame in time");
-        let address = frame.data().as_ptr() as u64;
-        let mut bytes = vec![0; frame.data().len()];
-        assert!(
-            holds_a_picture(address, &mut bytes),
-            "no picture to look for"
-        );
-        drop(frame);
-        let in_use = locked_kb();
-        assert_ne!(in_use, 0, "the frame memory is not locked");
+        let look = Look::start(&node);
         if unplug {
             let controls = Controls::open(&node).expect("open the controls");
             let disconnect = controls.find("disconnect").expect("list the controls");
             let id = disconnect.expect("vivid's Disconnect control").id;
             controls.set(id, 1).expect("unplug the camera");
         }
-        drop(dev);
-        assert!(
-            !holds_a_picture(address, &mut bytes),
-            "unplugged {unplug}: the last picture is still in memory"
-        );
-        let kept = if unplug { 0 } else { in_use };
-        assert_eq!(locked_kb(), kept, "unplugged {unplug}: memory kept, in kB");
+        look.end(!unplug, &format!("unplugged {unplug}"));
     }
 }
 
@@ -160,16 +186,7 @@ fn a_look_interrupted_by_sleep_ends_cleanly() {
     let state = std::env::var("FACEAUTH_TEST_SLEEP").expect("a state in /sys/power/state");
     let node = node("FACEAUTH_TEST_VIDEO");
     for _ in 0..2 {
-        let mut dev = open(&node);
-        dev.request_buffers(6).expect("buffers");
-        read_frames(&mut dev);
-        let frame = dev.next_frame(Duration::from_secs(5)).expect("dequeue");
-        let frame = frame.expect("a frame in time");
-        let address = frame.data().as_ptr() as u64;
-        let mut bytes = vec![0; frame.data().len()];
-        drop(frame);
-        let in_use = locked_kb();
-        assert_ne!(in_use, 0, "the frame memory is not locked");
+        let look = Look::start(&node);
 
         let alarm = "/sys/class/rtc/rtc0/wakealarm";
         std::fs::write(alarm, "0").expect("clear the alarm");
@@ -178,18 +195,9 @@ fn a_look_interrupted_by_sleep_ends_cleanly() {
         std::fs::write("/sys/power/state", &state).expect("sleep");
 
         // The camera may have stopped for good or carried on. Neither may hang.
-        let after = dev.next_frame(Duration::from_secs(5));
+        let after = look.dev.next_frame(Duration::from_secs(5));
         println!("first frame after waking: {:?}", after.map(|f| f.is_some()));
-        drop(dev);
-        assert!(
-            !holds_a_picture(address, &mut bytes),
-            "the last picture is still in memory"
-        );
-        assert_eq!(locked_kb(), in_use, "memory kept, in kB");
+        look.end(true, "after a sleep");
     }
-    read_frames(&mut {
-        let mut dev = open(&node);
-        dev.request_buffers(6).expect("buffers");
-        dev
-    });
+    Look::start(&node).end(true, "with no sleep");
 }
