@@ -71,6 +71,17 @@ pub enum Verdict {
     DenySurround,
 }
 
+/// The flash response at one pixel of a frame pair of the same size: lit
+/// less unlit, never below zero, and zero outside the frame.
+#[inline]
+pub fn flash_at(lit: &Grey, unlit: &Grey, x: i32, y: i32) -> f32 {
+    if x < 0 || y < 0 || x >= lit.width as i32 || y >= lit.height as i32 {
+        return 0.0;
+    }
+    let i = y as usize * lit.width + x as usize;
+    (lit.data[i] as f32 - unlit.data[i] as f32).max(0.0)
+}
+
 impl FlashResponse {
     /// `lit` and `unlit` are consecutive frames of the same size in the oriented
     /// orientation; `face` was detected on `lit`; `exposure` and `gain` are the
@@ -83,13 +94,6 @@ impl FlashResponse {
         gain: i64,
     ) -> FlashResponse {
         let (fw, fh) = (lit.width as i32, lit.height as i32);
-        let flash_at = |x: i32, y: i32| -> f32 {
-            if x < 0 || y < 0 || x >= fw || y >= fh {
-                return 0.0;
-            }
-            let i = y as usize * lit.width + x as usize;
-            (lit.data[i] as f32 - unlit.data[i] as f32).max(0.0)
-        };
         let [bx, by, bw, bh] = face.bbox;
         let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
         // Region between `lo` and `hi` times the box, optionally only the part
@@ -116,7 +120,7 @@ impl FlashResponse {
                         let inside =
                             ((x as f32 - cx).abs() < rx_lo) && ((y as f32 - cy).abs() < ry_lo);
                         if !inside {
-                            s += flash_at(x, y);
+                            s += flash_at(lit, unlit, x, y);
                             n += 1;
                         }
                         x += 2;
@@ -624,6 +628,18 @@ mod tests {
         let r = FlashResponse::measure(&lit, &unlit, &face(0.0, 0.0, 40.0, 40.0), 267, 16);
         assert_eq!(r.face_flash, 50.0);
         assert_eq!(r.ring_flash, (4.0 * 50.0) / 7.0);
+    }
+
+    #[test]
+    fn the_flash_of_a_pixel_outside_the_frame_is_zero() {
+        let lit = box_frame(3, 2, |x, y| (100 + 10 * y + x) as u8);
+        let unlit = box_frame(3, 2, |x, _| if x == 2 { 200 } else { 1 });
+        let at = |x, y| flash_at(&lit, &unlit, x, y);
+        assert_eq!((at(0, 0), at(1, 0), at(1, 1)), (99.0, 100.0, 110.0));
+        assert_eq!(at(2, 1), 0.0, "darker with the flash");
+        for (x, y) in [(-1, 0), (0, -1), (3, 0), (0, 2)] {
+            assert_eq!(at(x, y), 0.0, "({}, {})", x, y);
+        }
     }
 
     #[test]

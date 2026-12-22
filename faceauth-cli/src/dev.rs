@@ -1065,7 +1065,7 @@ fn verify(rest: &[&str]) -> Result<()> {
 /// on a flat print the albedo cancels and the ratio is smooth, on a face the
 /// geometry does not cancel and the ratio carries the relief.
 fn liveness_capture(rest: &[&str]) -> Result<()> {
-    use faceauth_engine::{align, Grey};
+    use faceauth_engine::{align, liveness::flash_at, Grey};
     let dir = models_dir(rest);
     let label = opt(rest, "--label").unwrap_or("unlabelled").to_string();
     let save = PathBuf::from(opt(rest, "--save").ok_or_else(|| anyhow!("--save DIR"))?);
@@ -1241,15 +1241,6 @@ fn liveness_capture(rest: &[&str]) -> Result<()> {
         };
         let glint_r = glint(face.landmarks[0][0], face.landmarks[0][1]);
         let glint_l = glint(face.landmarks[1][0], face.landmarks[1][1]);
-        // Full-resolution cues on the flash response (lit minus unlit) of the oriented frame.
-        let (fw, fh) = (lit.width, lit.height);
-        let flash_at = |x: i32, y: i32| -> f32 {
-            if x < 0 || y < 0 || x >= fw as i32 || y >= fh as i32 {
-                return 0.0;
-            }
-            let i = y as usize * fw + x as usize;
-            (lit.data[i] as f32 - unlit.data[i] as f32).max(0.0)
-        };
         let bw = face.bbox[2];
         // Glint at native resolution: brightest flash pixel within 5 px of each eye
         // landmark over the mean of that neighbourhood.
@@ -1258,7 +1249,7 @@ fn liveness_capture(rest: &[&str]) -> Result<()> {
             let (mut mx, mut sum, mut cnt) = (0f32, 0f32, 0usize);
             for dy in -5..=5 {
                 for dx in -5..=5 {
-                    let v = flash_at(cx + dx, cy + dy);
+                    let v = flash_at(lit, unlit, cx + dx, cy + dy);
                     mx = mx.max(v);
                     sum += v;
                     cnt += 1;
