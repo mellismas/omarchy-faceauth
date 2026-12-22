@@ -138,10 +138,7 @@ fn main() -> Result<()> {
             }
         }
         ["templates", "delete", rest @ ..] => {
-            only_flags(rest, &["--socket", "--user"])?;
-            let socket =
-                PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
-            let user = user_arg(rest)?;
+            let (socket, user) = socket_and_user(rest)?;
             let o = faceauth_daemon::server::delete_templates(&socket, &user)?;
             finish(&o)
         }
@@ -149,18 +146,12 @@ fn main() -> Result<()> {
         ["doctor", rest @ ..] => doctor(rest),
         ["enrol-control", word, rest @ ..] => {
             // From the enrolment window: continue, redo or cancel.
-            only_flags(rest, &["--socket", "--user"])?;
-            let socket =
-                PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
-            let user = user_arg(rest)?;
+            let (socket, user) = socket_and_user(rest)?;
             let o = faceauth_daemon::server::enrol_control(&socket, &user, word)?;
             finish(&o)
         }
         ["probe", rest @ ..] => {
-            only_flags(rest, &["--socket", "--user"])?;
-            let socket =
-                PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
-            let user = user_arg(rest)?;
+            let (socket, user) = socket_and_user(rest)?;
             let o = faceauth_daemon::server::probe(&socket, &user, Duration::from_secs(5))?;
             finish(&o)
         }
@@ -409,10 +400,7 @@ fn main() -> Result<()> {
             // user is watched, and if so what the watch last decided.
             // Root and the watched user get the decision; anyone else
             // only the mode (H16).
-            only_flags(rest, &["--socket", "--user"])?;
-            let socket =
-                PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
-            let user = user_arg(rest)?;
+            let (socket, user) = socket_and_user(rest)?;
             let o = faceauth_daemon::server::presence_mode(&socket, &user, "query")?;
             finish(&o)
         }
@@ -435,6 +423,13 @@ fn main() -> Result<()> {
         }
         _ => usage(),
     }
+}
+
+/// `--socket` and `--user`, for a command that takes no other flag.
+fn socket_and_user(rest: &[&str]) -> Result<(PathBuf, String)> {
+    only_flags(rest, &["--socket", "--user"])?;
+    let socket = PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
+    Ok((socket, user_arg(rest)?))
 }
 
 extern "C" {
