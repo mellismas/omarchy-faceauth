@@ -87,6 +87,20 @@ class TrackedNames(unittest.TestCase):
                 for suffix in (".", " "):
                     self.assert_rejected(prefix + expected.upper() + suffix, expected)
 
+    def test_rejects_windows_short_names(self) -> None:
+        for path in (
+            "GITLEA~1.TOM",
+            "gitlea~1.tom",
+            "GITLEA~2.TOM",
+            "GI7F3A~1.TOM",
+            "GITATT~1",
+            "sub/GITLEA~1",
+            "GITHUB~1/CODEOWNERS",
+            "GITLEA~1.TOM. ",
+            "GITLEA\u200c~1.TOM",
+        ):
+            self.assert_rejected(path, "Windows short name")
+
     def test_exact_and_distinct_names_pass(self) -> None:
         result = check_index(
             b".gitleaks.toml",
@@ -99,6 +113,9 @@ class TrackedNames(unittest.TestCase):
             ".G\u0130TATTRIBUTES".encode(),
             ".GI\u0307TATTRIBUTES".encode(),
             ".gitleak\u03c2.toml".encode(),
+            b"notes~.md",
+            b"v1~2-beta.txt",
+            b"backup~1.json",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 

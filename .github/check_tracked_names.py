@@ -1,13 +1,19 @@
 """Require the lowercase CODEOWNERS spelling of tracked scanner inputs.
 
+Also refuse names shaped like Windows short names, such as GITLEA~1.TOM.
 Reads the tracked paths from standard input, as Git prints them with -z.
 Run it through check-tracked-names.sh, which also fails when Git does.
 """
 
+import re
 import sys
 import unicodedata
 
 PROTECTED = {".gitleaks.toml", ".gitleaks.json", ".gitleaksignore", ".gitattributes"}
+# Windows can give a long name a second, short one, such as GITLEA~1.TOM for
+# .gitleaks.toml, so a file tracked under it can replace the real one. The
+# number depends on the folder, so refuse the shape and not one name.
+SHORT_NAME = re.compile(r"[^.]{1,8}~[0-9]{1,6}(\.[^.]{0,3})?")
 
 
 def folded_name(name: str) -> str:
@@ -26,7 +32,7 @@ def folded_name(name: str) -> str:
 
 
 def main() -> int:
-    """Check every path on stdin; return 0 if clean, 1 on a variant spelling, 2 on bad input."""
+    """Check every path on stdin; return 0 if clean, 1 on a refused name, 2 on bad input."""
     if len(sys.argv) != 1:
         print("Usage: check-tracked-names.sh (no arguments)", file=sys.stderr)
         return 2
@@ -50,6 +56,12 @@ def main() -> int:
         if expected in PROTECTED and name != expected:
             print(
                 f"{path!a}: use the exact CODEOWNERS spelling {expected}",
+                file=sys.stderr,
+            )
+            status = 1
+        if any(SHORT_NAME.fullmatch(folded_name(part)) for part in path.split("/")):
+            print(
+                f"{path!a}: rename it, it looks like a Windows short name",
                 file=sys.stderr,
             )
             status = 1
