@@ -48,8 +48,9 @@ pub struct VideoDevice {
     buffers: Vec<Buffer>,
     streaming: bool,
     /// The reserved memory `buffers` points into, while it is borrowed. Stays
-    /// below `file`: fields drop in this order, and only a closed camera has
-    /// certainly let go of the memory, one unplugged during a look included.
+    /// below `file`: fields drop in this order, and closing the camera makes
+    /// the driver let go of the memory, also when it was unplugged during the
+    /// look and refused to stop.
     lent: Option<Lent>,
 }
 

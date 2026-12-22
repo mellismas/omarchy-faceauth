@@ -464,7 +464,9 @@ memory is locked so it stays out of swap; if the lock is refused, the daemon
 logs a warning and carries on without it. The camera itself is still closed
 between looks, so other programs can use it. Closing it makes the driver let go
 of the memory, which is then wiped. If the camera was unplugged during the
-look, the wiped memory is given up and the next look sets aside new. A driver
+look, the wiped memory is given up and the next look sets aside new. There is
+one exception: if a child process still holds the camera file after an unplug,
+some drivers keep writing, but only to memory that was already given up. A driver
 that says it can't write to a program's memory allocates its own buffers for
 every look, as before, and the log says so once.
 
