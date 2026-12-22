@@ -1250,49 +1250,7 @@ fn liveness_capture(rest: &[&str]) -> Result<()> {
             let i = y as usize * fw + x as usize;
             (lit.data[i] as f32 - unlit.data[i] as f32).max(0.0)
         };
-        let [bx, by, bw, bh] = face.bbox;
-        let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
-        // Face region: the inner 70% of the box. Surround: a ring from 1.4x to 2.0x the
-        // box, which on a real head is the space beside the ears and above the hair.
-        let mean_region = |scale_lo: f32, scale_hi: f32| -> f32 {
-            let (mut s, mut n) = (0f32, 0usize);
-            let (rx_lo, ry_lo, rx_hi, ry_hi) = (
-                bw * scale_lo / 2.0,
-                bh * scale_lo / 2.0,
-                bw * scale_hi / 2.0,
-                bh * scale_hi / 2.0,
-            );
-            let (x0, x1) = (
-                (cx - rx_hi).max(0.0) as i32,
-                (cx + rx_hi).min(fw as f32 - 1.0) as i32,
-            );
-            let (y0, y1) = (
-                (cy - ry_hi).max(0.0) as i32,
-                (cy + ry_hi).min(fh as f32 - 1.0) as i32,
-            );
-            let mut y = y0;
-            while y <= y1 {
-                let mut x = x0;
-                while x <= x1 {
-                    let inside_lo =
-                        ((x as f32 - cx).abs() < rx_lo) && ((y as f32 - cy).abs() < ry_lo);
-                    if !inside_lo {
-                        s += flash_at(x, y);
-                        n += 1;
-                    }
-                    x += 2;
-                }
-                y += 2;
-            }
-            if n == 0 {
-                0.0
-            } else {
-                s / n as f32
-            }
-        };
-        let face_flash = mean_region(0.0, 0.7);
-        let ring_flash = mean_region(1.4, 2.0);
-        let _ = (face_flash, ring_flash);
+        let bw = face.bbox[2];
         // Glint at native resolution: brightest flash pixel within 5 px of each eye
         // landmark over the mean of that neighbourhood.
         let glint_native = |ex: f32, ey: f32| -> f32 {
