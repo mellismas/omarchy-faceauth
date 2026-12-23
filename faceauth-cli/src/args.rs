@@ -49,10 +49,19 @@ fn opt_value<'a>(rest: &'a [&str], key: &str) -> Result<Option<&'a str>> {
     }
 }
 
-/// The value after `key`, once `only_args` has refused a key without one.
-/// The development tools don't call that, so there the key is ignored.
+/// The value after `key`, once `only_args` (in the development tools,
+/// `values_given`) has refused a key without one.
 pub(super) fn opt<'a>(rest: &'a [&str], key: &str) -> Option<&'a str> {
     opt_value(rest, key).ok().flatten()
+}
+
+/// Refuse any of `options` that is given without its value, each time it is
+/// given.
+#[cfg(feature = "dev-tools")]
+pub(super) fn values_given(rest: &[&str], options: &[&str]) -> Result<()> {
+    (0..rest.len())
+        .filter(|&i| options.contains(&rest[i]))
+        .try_for_each(|i| opt_value(&rest[i..], rest[i]).map(drop))
 }
 
 /// The command line, or an error naming the first argument that is not text.
@@ -145,6 +154,8 @@ mod arg_tests {
         assert!(check(&["--user", "mike", "--dismis"]).is_err());
         assert!(check(&["--user", "mike", "--dismiss"]).is_ok());
         assert!(check(&["--user", "mike", "bob"]).is_err());
+        #[cfg(feature = "dev-tools")]
+        assert!(values_given(&["--log", "a", "--log"], &["--log"]).is_err());
     }
 
     /// J23: the default user is never the literal "user" and never root.

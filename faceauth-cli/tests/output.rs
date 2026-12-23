@@ -390,14 +390,42 @@ fn an_argument_a_command_does_not_take_is_refused_and_changes_nothing() {
     assert!(!models.exists());
 }
 
-/// The second of two values would be dropped, so it is refused.
+/// An option given twice, one that belongs to another form of `enroll`, or a
+/// second answer to the approval window is refused too: it would be dropped.
 #[test]
-fn an_option_given_twice_is_refused() {
+fn an_option_that_would_not_be_used_is_refused() {
     let dir = Scratch::new();
     let socket = dir.0.join("nobody");
     let own = ["--user", "mike", "--socket", socket.to_str().unwrap()];
-    let args = [&["templates", "delete", "--user", "bob"], &own[..]].concat();
-    faceauth(&args).is(1, "", "Error: --user is given twice\n");
+    let form = |option| format!("{} does not go with this form of enroll", option);
+    for (args, error) in [
+        (
+            &["templates", "delete", "--user", "bob"][..],
+            "--user is given twice".to_string(),
+        ),
+        (&["enroll", "--count", "3"], form("--count")),
+        (&["enroll", "--guided", "--seconds", "3"], form("--seconds")),
+        (&["enroll", "--poses", "up"], form("--poses")),
+        (&["enroll", "--look", "--poses", "up"], form("--poses")),
+        (
+            &["enroll", "--look", "--start", "distance"],
+            form("--start"),
+        ),
+        (&["enroll", "--terminal", "--count", "3"], form("--count")),
+        (&["enroll", "--terminal", "--look"], form("--look")),
+        (&["enroll", "--guided", "--look"], form("--guided")),
+        (&["enroll", "--terminal", "--guided"], form("--guided")),
+        (
+            &["consent-answer", "--dismiss", "--passwordless", "15"],
+            "give one answer, not --dismiss and --passwordless".to_string(),
+        ),
+        (
+            &["consent-answer", "--rearm", "--ack"],
+            "give one answer, not --ack and --rearm".to_string(),
+        ),
+    ] {
+        faceauth(&[args, &own].concat()).is(1, "", &format!("Error: {}\n", error));
+    }
 }
 
 /// Bytes that are no text are a refusal like any other, not a crash.

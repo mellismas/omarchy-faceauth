@@ -8,6 +8,7 @@
 //! bound to the IR sensor it probed like the daemon's own enrolment (H5),
 //! and still must not exist in the package.
 
+use super::args::values_given;
 use super::*;
 use faceauth_camera::calib::{self, Exposure, Window};
 use faceauth_camera::unpack::{bayer_reduce, BayerOrder};
@@ -16,9 +17,23 @@ use std::io::Write;
 
 pub(super) const USAGE: &str = "\n  faceauth cam test [--seconds N] [--led on|off|alt] [--snapshot DIR] [--ir-only] [--exposure LINES]\n  faceauth engine inspect MODEL.onnx\n  faceauth engine test --models DIR IMAGE.pgm [IMAGE2.pgm]\n  faceauth engine mesh --models DIR IMAGE.pgm\n  faceauth engine live --models DIR [--seconds N] [--led on|off] [--save DIR]\n  faceauth liveness capture --models DIR --label TEXT --save DIR [--seconds N]\n  faceauth sweep [--user NAME] [--seconds N] [--log FILE] [--threshold T]   (root; scores per frame while you turn your head)\n  faceauth pose [--user NAME] [--rounds N] [--seconds N]   (root; a live pose readout)\n  faceauth enroll --store DIR ...                   (direct camera access; templates bound to the probed IR sensor)\n  faceauth verify --store DIR [--user NAME] [--seconds N] [--label TEXT --log scores.csv]";
 
+/// The options `opt` reads here, which must not lose their value unnoticed.
+const OPTIONS: &[&str] = &[
+    "--socket",
+    "--models",
+    "--store",
+    "--label",
+    "--seconds",
+    "--count",
+    "--rounds",
+    "--threshold",
+    "--save",
+    "--log",
+];
+
 /// The development commands, or None when `argv` is not one of them.
 pub(super) fn dispatch(argv: &[&str]) -> Option<Result<()>> {
-    match run(argv) {
+    match values_given(argv, OPTIONS).and_then(|()| run(argv)) {
         Err(e) if e.to_string() == NOT_A_DEV_COMMAND => None,
         r => Some(r),
     }

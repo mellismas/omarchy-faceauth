@@ -65,9 +65,7 @@ fn main() -> Result<()> {
         ["cam", "graph"] => cam_graph(),
         ["enroll", rest @ ..] => {
             // Production path: the daemon owns the camera and the store.
-            let options = ["--label", "--poses", "--start", "--seconds", "--count"];
-            let forms = ["--guided", "--terminal", "--look"];
-            let (socket, user) = socket_and_user(rest, &options, &forms)?;
+            let (socket, user) = enroll_args(rest)?;
             let label = opt(rest, "--label").unwrap_or("enrol");
             if rest.contains(&"--terminal") {
                 let only: Vec<String> = opt(rest, "--poses")
@@ -173,8 +171,7 @@ fn main() -> Result<()> {
             }
         }
         ["consent-answer", rest @ ..] => {
-            let answers = ["--dismiss", "--ack", "--rearm"];
-            let (socket, user) = socket_and_user(rest, &["--passwordless"], &answers)?;
+            let (socket, user) = answer_args(rest)?;
             // The token came with the window's payload; without it the daemon
             // treats the answer as nobody's. It arrives on stdin, first line,
             // never on the command line (argv is readable and journaled).
@@ -300,6 +297,47 @@ fn socket_and_user(
     only_args(rest, &[&["--socket", "--user"], options].concat(), switches)?;
     let socket = PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
     Ok((socket, user_arg(rest)?))
+}
+
+/// `enroll` has three forms; an option of another form would be dropped, so
+/// it is refused.
+fn enroll_args(rest: &[&str]) -> Result<(PathBuf, String)> {
+    let options = ["--label", "--poses", "--start", "--seconds", "--count"];
+    let found = socket_and_user(rest, &options, &["--guided", "--terminal", "--look"])?;
+    let own: &[&str] = if rest.contains(&"--terminal") {
+        &["--poses"]
+    } else if rest.contains(&"--look") {
+        &["--look", "--seconds", "--count"]
+    } else {
+        &["--guided", "--start"]
+    };
+    let all = [
+        "--guided",
+        "--look",
+        "--poses",
+        "--start",
+        "--seconds",
+        "--count",
+    ];
+    if let Some(other) = all.iter().find(|o| rest.contains(o) && !own.contains(o)) {
+        bail!("{} does not go with this form of enroll", other);
+    }
+    Ok(found)
+}
+
+/// `consent-answer` gives one answer; a second one would be dropped, so it is
+/// refused.
+fn answer_args(rest: &[&str]) -> Result<(PathBuf, String)> {
+    let switches = ["--dismiss", "--ack", "--rearm"];
+    let found = socket_and_user(rest, &["--passwordless"], &switches)?;
+    let answers: Vec<&str> = ["--ack", "--dismiss", "--rearm", "--passwordless"]
+        .into_iter()
+        .filter(|a| rest.contains(a))
+        .collect();
+    if answers.len() > 1 {
+        bail!("give one answer, not {}", answers.join(" and "));
+    }
+    Ok(found)
 }
 
 /// Print what an enrolment saved; any other answer is the error, whole.
