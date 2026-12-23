@@ -11,7 +11,8 @@ use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq)]
 struct Fingerprint {
@@ -29,11 +30,18 @@ fn fingerprint(p: &Path) -> Result<Fingerprint> {
     })
 }
 
+/// How long a load that finds a set in the clear waits before it asks a TPM
+/// that could not seal once more.
+const ASK_GAP: Duration = Duration::from_secs(600);
+
 pub struct Store {
     dir: PathBuf,
     /// Decided at open. A store that could not seal then asks again before
-    /// an enrolment, and before it would refuse to write a sealed set.
-    sealing: Mutex<Sealing>,
+    /// an enrolment, before it would refuse to write a sealed set, and now
+    /// and then while a set lies in the clear (`ask_in_background`).
+    pub(super) sealing: Arc<Mutex<Sealing>>,
+    /// When a load last asked in the background.
+    asked: Mutex<Option<Instant>>,
     /// How to re-probe sealing (tests inject one that stays plain).
     probe: fn() -> Sealing,
     /// The credential tool. Tests point it at /bin/false: an unseal from a
@@ -72,7 +80,8 @@ impl Store {
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         Ok(Store {
             dir,
-            sealing: Mutex::new(sealing),
+            sealing: Arc::new(Mutex::new(sealing)),
+            asked: Mutex::new(None),
             probe,
             creds_bin: PathBuf::from(SYSTEMD_CREDS),
             cache: Mutex::new(HashMap::new()),
@@ -224,7 +233,9 @@ impl Store {
         let text =
             std::fs::read_to_string(&plain).with_context(|| format!("read {}", plain.display()))?;
         let t = self.parse(&text, &plain, user)?;
-        if let (Some(t), Sealing::Tpm) = (&t, &self.sealing()) {
+        if t.is_some() && self.sealing() != Sealing::Tpm {
+            self.ask_in_background();
+        } else if let Some(t) = &t {
             // Found in the clear on a machine that can seal: seal it now.
             match self.save(t) {
                 Ok(p) => log::info!(
@@ -232,7 +243,14 @@ impl Store {
                     plain.display(),
                     p.display()
                 ),
-                Err(e) => log::warn!("{}: could not seal: {}", plain.display(), e),
+                Err(e) => {
+                    log::warn!("{}: could not seal: {:#}", plain.display(), e);
+                    // Not again on the next load: wait for the TPM to work.
+                    if let (Ok(mut s), Ok(mut asked)) = (self.sealing.lock(), self.asked.lock()) {
+                        *s = Sealing::Plain(format!("{:#}", e));
+                        *asked = Some(Instant::now());
+                    }
+                }
             }
         }
         Ok(t)
@@ -283,8 +301,17 @@ impl Store {
                 seal(&self.creds_bin, &cred_name(&t.user), json.as_bytes())?,
                 Some(plain_path),
             ),
-            Sealing::Plain(_) => (plain_path, json.into_bytes(), None),
+            Sealing::Plain(_) => (plain_path, json.clone().into_bytes(), None),
         };
+        if let Some(plain) = remove.as_ref().filter(|p| p.exists()) {
+            // The plaintext is the only copy known to open until the sealed
+            // one has been opened too.
+            let back = unseal(&self.creds_bin, &cred_name(&t.user), &bytes)
+                .with_context(|| format!("open the sealed copy of {}", plain.display()))?;
+            if back != json.as_bytes() {
+                bail!("the sealed copy of {} differs from it", plain.display());
+            }
+        }
         // A unique staging name per write: two saves for one user cannot
         // rename each other's partial file into place, and a failed write
         // leaves nothing behind.
@@ -393,6 +420,28 @@ impl Store {
             return Ok(None);
         }
         self.set_aside_unreadable(user)
+    }
+
+    /// Ask the TPM again without holding up the caller, who may be logging in:
+    /// a broken one can take a minute to say so. At most once per `ASK_GAP`,
+    /// so a TPM in lockout is left alone. The next load acts on the answer.
+    fn ask_in_background(&self) {
+        let Ok(mut asked) = self.asked.lock() else {
+            return;
+        };
+        if asked.is_some_and(|t| t.elapsed() < ASK_GAP) {
+            return;
+        }
+        *asked = Some(Instant::now());
+        let (probe, sealing) = (self.probe, Arc::clone(&self.sealing));
+        std::thread::spawn(move || {
+            if probe() == Sealing::Tpm {
+                log::info!("sealing available again");
+                if let Ok(mut s) = sealing.lock() {
+                    *s = Sealing::Tpm;
+                }
+            }
+        });
     }
 
     /// Whether this store can seal at this moment. A TPM that failed when the

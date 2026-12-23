@@ -453,6 +453,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A set saved in the clear while the TPM was failing is sealed once the
+    /// TPM works, without an enrolment or a restart. A TPM that keeps failing
+    /// is not asked on every load.
+    #[test]
+    fn a_plaintext_set_is_sealed_once_the_tpm_works() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let dir = temp("reseal");
+        let _ = std::fs::remove_dir_all(&dir);
+        let failing = || Sealing::Plain("TPM probe failed: No locks available".into());
+        let mut set = UserTemplates::new("alice", 1000, "glintr100");
+        set.templates.push(tmpl(vec![1.0, 0.0], 1, CAM));
+        let count = |s: &Store| s.load("alice").unwrap().unwrap().templates.len();
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < end, "{}", what);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        let store = Store::open_with_probe(&dir, failing(), || {
+            ASKED.fetch_add(1, SeqCst);
+            Sealing::Plain("still failing".into())
+        })
+        .unwrap();
+        let plain = store.save(&set).unwrap();
+        for _ in 0..50 {
+            assert_eq!(count(&store), 1);
+        }
+        until("the TPM was never asked", &|| ASKED.load(SeqCst) > 0);
+        assert_eq!(count(&store), 1);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(ASKED.load(SeqCst), 1, "one question, however many loads");
+        assert!(plain.exists());
+
+        let mut store = Store::open_with_probe(&dir, failing(), || Sealing::Tpm).unwrap();
+        store.creds_bin = script(&dir, "creds-echo.sh", "cat");
+        assert_eq!(count(&store), 1, "the load that asks still answers");
+        until("the TPM's answer never came", &|| {
+            store.sealing() == Sealing::Tpm
+        });
+        assert_eq!(count(&store), 1);
+        assert!(store.is_sealed("alice") && !plain.exists());
+        assert_eq!(count(&store), 1, "and the sealed set opens");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The plaintext set goes only after the sealed one has been opened and
+    /// compared with it.
+    #[test]
+    fn a_plaintext_set_stays_when_its_sealed_copy_does_not_open() {
+        let dir = temp("reseal-bad");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::open_with(&dir, Sealing::Plain("test".into())).unwrap();
+        let mut set = UserTemplates::new("alice", 1000, "glintr100");
+        set.templates.push(tmpl(vec![1.0, 0.0], 1, CAM));
+        let plain = store.save(&set).unwrap();
+        for open in [
+            "echo 'No locks available' >&2; exit 1",
+            "echo something else",
+        ] {
+            let body = format!("[ \"$1\" = encrypt ] && exec cat\ncat >/dev/null\n{}", open);
+            store.creds_bin = script(&dir, "creds-one-way.sh", &body);
+            *store.sealing.lock().unwrap() = Sealing::Tpm;
+            assert_eq!(store.load("alice").unwrap().unwrap().templates.len(), 1);
+            assert!(plain.exists(), "the only good copy went: {}", open);
+            assert!(!store.is_sealed("alice"), "{}", open);
+            assert_ne!(store.sealing(), Sealing::Tpm, "the next load tries again");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The tool's words alone are not enough: when the TPM fails on a test
     /// value too, the fault is the TPM's and the sealed set stays.
     #[test]
