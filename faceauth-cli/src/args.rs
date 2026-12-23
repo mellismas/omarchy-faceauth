@@ -1,7 +1,7 @@
 //! The argument helpers every subcommand shares, and the exit status a
-//! scripted subcommand returns. A flag a command does not know is refused
-//! rather than ignored, so a misspelt flag never runs the command without
-//! it.
+//! scripted subcommand returns. An argument a command does not know is
+//! refused rather than ignored, so a misspelt one never runs the command
+//! without it.
 
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -30,7 +30,7 @@ fn target_user() -> Result<String> {
 /// `--user NAME` when given, else the target user. A `--user` with no
 /// name is an error, not a fall-through to somebody else (J23).
 pub(super) fn user_arg(rest: &[&str]) -> Result<String> {
-    match opt_value(rest, "--user") {
+    match opt(rest, "--user") {
         Ok(Some(u)) => Ok(u.to_string()),
         Ok(None) => target_user(),
         Err(e) => Err(e),
@@ -39,29 +39,34 @@ pub(super) fn user_arg(rest: &[&str]) -> Result<String> {
 
 /// The value after `key`: `Ok(None)` when the flag is absent, an error
 /// when it is the last argument or is followed by another flag.
-fn opt_value<'a>(rest: &'a [&str], key: &str) -> Result<Option<&'a str>> {
+pub(super) fn opt<'a>(rest: &'a [&str], key: &str) -> Result<Option<&'a str>> {
     let Some(i) = rest.iter().position(|a| *a == key) else {
         return Ok(None);
     };
-    match rest.get(i + 1) {
-        Some(v) if !v.starts_with("--") => Ok(Some(v)),
+    value(key, rest.get(i + 1)).map(Some)
+}
+
+fn value<'a>(key: &str, next: Option<&&'a str>) -> Result<&'a str> {
+    match next {
+        Some(v) if !v.starts_with("--") => Ok(v),
         _ => bail!("{} needs a value", key),
     }
 }
 
-pub(super) fn opt<'a>(rest: &'a [&str], key: &str) -> Option<&'a str> {
-    opt_value(rest, key).ok().flatten()
-}
-
-/// Refuse a flag no subcommand of this name takes: a misspelt `--user`
-/// must not fall through to the default user, and a misspelt `--dismiss`
-/// must not read as a password answer (J23).
-pub(super) fn only_flags(rest: &[&str], allowed: &[&str]) -> Result<()> {
-    if let Some(bad) = rest
-        .iter()
-        .find(|a| a.starts_with("--") && !allowed.contains(a))
-    {
-        bail!("unknown flag {}", bad);
+/// Refuse anything but `options`, each with its value, and `switches`: a
+/// misspelt `--user`, or a bare name in its place, must not fall through to
+/// the default user, and a misspelt `--dismiss` must not read as a password
+/// answer (J23).
+pub(super) fn only_args(rest: &[&str], options: &[&str], switches: &[&str]) -> Result<()> {
+    let mut args = rest.iter();
+    while let Some(a) = args.next() {
+        if options.contains(a) {
+            value(a, args.next())?;
+        } else if a.starts_with('-') && !switches.contains(a) {
+            bail!("unknown flag {}", a);
+        } else if !switches.contains(a) {
+            bail!("unexpected argument {:?}", a);
+        }
     }
     Ok(())
 }
@@ -112,18 +117,16 @@ mod arg_tests {
     /// error rather than a fall-through; an unknown flag is refused.
     #[test]
     fn a_valueless_user_flag_and_an_unknown_flag_are_refused() {
-        assert_eq!(
-            opt_value(&["--user", "mike"], "--user").unwrap(),
-            Some("mike")
-        );
-        assert_eq!(opt_value(&["--socket", "/x"], "--user").unwrap(), None);
-        assert!(opt_value(&["--user"], "--user").is_err());
-        assert!(opt_value(&["--user", "--dismiss"], "--user").is_err());
+        assert_eq!(opt(&["--user", "mike"], "--user").unwrap(), Some("mike"));
+        assert_eq!(opt(&["--socket", "/x"], "--user").unwrap(), None);
+        assert!(opt(&["--user"], "--user").is_err());
+        assert!(opt(&["--user", "--dismiss"], "--user").is_err());
         assert!(user_arg(&["--user"]).is_err());
         assert_eq!(user_arg(&["--user", "mike"]).unwrap(), "mike");
-        assert!(only_flags(&["--user", "mike", "--dismis"], &["--user", "--dismiss"]).is_err());
-        assert!(only_flags(&["--user", "mike", "--dismiss"], &["--user", "--dismiss"]).is_ok());
-        assert!(only_flags(&["continue"], &[]).is_ok());
+        let check = |rest: &[&str]| only_args(rest, &["--user"], &["--dismiss"]);
+        assert!(check(&["--user", "mike", "--dismis"]).is_err());
+        assert!(check(&["--user", "mike", "--dismiss"]).is_ok());
+        assert!(check(&["--user", "mike", "bob"]).is_err());
     }
 
     /// J23: the default user is never the literal "user" and never root.

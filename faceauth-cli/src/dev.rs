@@ -38,7 +38,7 @@ fn run(argv: &[&str]) -> Result<()> {
         ["engine", "mesh", rest @ ..] => {
             // The dense landmarks and the head pose from them, on a still
             // frame: detect, mesh, pose, and the five-point pose beside it.
-            let dir = models_dir(rest);
+            let dir = models_dir(rest)?;
             let img = faceauth_engine::Grey::read_pgm(
                 rest.iter()
                     .find(|a| a.ends_with(".pgm"))
@@ -97,10 +97,10 @@ fn run(argv: &[&str]) -> Result<()> {
             // templates as they are. The user turns slowly left, right, up
             // and down; every frame is scored and binned by yaw.
             let socket =
-                PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
+                PathBuf::from(opt(rest, "--socket")?.unwrap_or(faceauth_daemon::config::SOCKET));
             let user = user_arg(rest)?;
-            let seconds: f32 = opt(rest, "--seconds").unwrap_or("20").parse()?;
-            let threshold: f32 = opt(rest, "--threshold").unwrap_or("0.70").parse()?;
+            let seconds: f32 = opt(rest, "--seconds")?.unwrap_or("20").parse()?;
+            let threshold: f32 = opt(rest, "--threshold")?.unwrap_or("0.70").parse()?;
             println!("Pose sweep for {}: {} s. Follow the cues; move slowly and keep your eyes on the screen.", user, seconds as u32);
             // Cues on a timer while the daemon records: five equal phases.
             let cues = [
@@ -130,7 +130,7 @@ fn run(argv: &[&str]) -> Result<()> {
                 println!("{}", serde_json::to_string(&o)?);
                 return Ok(());
             };
-            if let Some(path) = opt(rest, "--log") {
+            if let Some(path) = opt(rest, "--log")? {
                 use std::io::Write as _;
                 let mut f = std::fs::OpenOptions::new()
                     .append(true)
@@ -243,10 +243,10 @@ fn run(argv: &[&str]) -> Result<()> {
             // Root: a live readout of the pose measures, a few seconds at a
             // time, so a person can see what a turn or a tilt reads.
             let socket =
-                PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
+                PathBuf::from(opt(rest, "--socket")?.unwrap_or(faceauth_daemon::config::SOCKET));
             let user = user_arg(rest)?;
-            let rounds: usize = opt(rest, "--rounds").unwrap_or("8").parse()?;
-            let seconds: f32 = opt(rest, "--seconds").unwrap_or("3").parse()?;
+            let rounds: usize = opt(rest, "--rounds")?.unwrap_or("8").parse()?;
+            let seconds: f32 = opt(rest, "--seconds")?.unwrap_or("3").parse()?;
             println!("Pose readout for {}: {} rounds of {} s. Turn is yaw (negative left), pitch is nose_pitch (higher is chin down). Move and watch.", user, rounds, seconds);
             println!(
                 "{:>5} {:>7} {:>7} {:>7} {:>7} {:>7} {:>6}",
@@ -576,24 +576,19 @@ fn write_ppm(path: &PathBuf, w: usize, h: usize, data: &[[u8; 3]]) -> Result<()>
     Ok(())
 }
 
-fn models_dir(rest: &[&str]) -> PathBuf {
-    let mut it = rest.iter();
-    while let Some(a) = it.next() {
-        if *a == "--models" {
-            if let Some(d) = it.next() {
-                return PathBuf::from(d);
-            }
-        }
+fn models_dir(rest: &[&str]) -> Result<PathBuf> {
+    if let Some(d) = opt(rest, "--models")? {
+        return Ok(PathBuf::from(d));
     }
-    std::env::var("FACEAUTH_MODELS")
+    Ok(std::env::var("FACEAUTH_MODELS")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/usr/share/faceauth/models"))
+        .unwrap_or_else(|_| PathBuf::from("/usr/share/faceauth/models")))
 }
 
 /// Detect and embed faces in one or two PGM images; with two, print their similarity.
 fn engine_test(rest: &[&str]) -> Result<()> {
     use faceauth_engine::{Grey, Pipeline};
-    let dir = models_dir(rest);
+    let dir = models_dir(rest)?;
     let images: Vec<&str> = rest
         .iter()
         .copied()
@@ -645,7 +640,7 @@ fn engine_test(rest: &[&str]) -> Result<()> {
 /// the similarity of successive embeddings (same person, so it should stay high).
 fn engine_live(rest: &[&str]) -> Result<()> {
     use faceauth_engine::{Grey, Pipeline};
-    let dir = models_dir(rest);
+    let dir = models_dir(rest)?;
     let mut seconds = 10u64;
     let mut led = "on";
     let mut save: Option<PathBuf> = None;
@@ -913,12 +908,12 @@ fn capture_burst(
 
 fn enroll(rest: &[&str]) -> Result<()> {
     use faceauth_daemon::store::{now_secs, Template, UserTemplates};
-    let dir = models_dir(rest);
-    let store = dev_store(opt(rest, "--store").ok_or_else(|| anyhow!("--store DIR"))?)?;
+    let dir = models_dir(rest)?;
+    let store = dev_store(opt(rest, "--store")?.ok_or_else(|| anyhow!("--store DIR"))?)?;
     let user = user_arg(rest)?;
-    let label = opt(rest, "--label").unwrap_or("enrol").to_string();
-    let seconds: u64 = opt(rest, "--seconds").unwrap_or("12").parse()?;
-    let count: usize = opt(rest, "--count").unwrap_or("10").parse()?;
+    let label = opt(rest, "--label")?.unwrap_or("enrol").to_string();
+    let seconds: u64 = opt(rest, "--seconds")?.unwrap_or("12").parse()?;
+    let count: usize = opt(rest, "--count")?.unwrap_or("10").parse()?;
     let mut p = faceauth_engine::Pipeline::load(&dir)?;
     // The account and the camera the templates bind to, resolved before
     // the capture: the store requires both, so this path writes the same
@@ -981,10 +976,10 @@ fn enroll(rest: &[&str]) -> Result<()> {
 }
 
 fn verify(rest: &[&str]) -> Result<()> {
-    let dir = models_dir(rest);
-    let store = dev_store(opt(rest, "--store").ok_or_else(|| anyhow!("--store DIR"))?)?;
+    let dir = models_dir(rest)?;
+    let store = dev_store(opt(rest, "--store")?.ok_or_else(|| anyhow!("--store DIR"))?)?;
     let user = user_arg(rest)?;
-    let seconds: u64 = opt(rest, "--seconds").unwrap_or("5").parse()?;
+    let seconds: u64 = opt(rest, "--seconds")?.unwrap_or("5").parse()?;
     let u = store
         .load(&user)?
         .ok_or_else(|| anyhow!("no templates for {}", user))?;
@@ -997,8 +992,8 @@ fn verify(rest: &[&str]) -> Result<()> {
         return Ok(());
     }
     let mut best = -1f32;
-    let label = opt(rest, "--label").unwrap_or("genuine");
-    let mut log = match opt(rest, "--log") {
+    let label = opt(rest, "--label")?.unwrap_or("genuine");
+    let mut log = match opt(rest, "--log")? {
         Some(path) => Some(
             std::fs::OpenOptions::new()
                 .append(true)
@@ -1050,10 +1045,10 @@ fn verify(rest: &[&str]) -> Result<()> {
 /// geometry does not cancel and the ratio carries the relief.
 fn liveness_capture(rest: &[&str]) -> Result<()> {
     use faceauth_engine::{align, Grey};
-    let dir = models_dir(rest);
-    let label = opt(rest, "--label").unwrap_or("unlabelled").to_string();
-    let save = PathBuf::from(opt(rest, "--save").ok_or_else(|| anyhow!("--save DIR"))?);
-    let seconds: u64 = opt(rest, "--seconds").unwrap_or("8").parse()?;
+    let dir = models_dir(rest)?;
+    let label = opt(rest, "--label")?.unwrap_or("unlabelled").to_string();
+    let save = PathBuf::from(opt(rest, "--save")?.ok_or_else(|| anyhow!("--save DIR"))?);
+    let seconds: u64 = opt(rest, "--seconds")?.unwrap_or("8").parse()?;
     std::fs::create_dir_all(&save)?;
     let mut p = faceauth_engine::Pipeline::load(&dir)?;
     let g = faceauth_camera::ipu3::probe()?.ok_or_else(|| anyhow!("no IPU3 graph"))?;

@@ -2,7 +2,7 @@
 //! checked against the manifest's size and SHA-256. On an installed system
 //! the models package owns these files.
 
-use super::args::opt;
+use super::args::{only_args, opt};
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::PathBuf;
 
@@ -11,9 +11,10 @@ use std::path::PathBuf;
 /// package owns the files under the default directory, and setup never calls
 /// this.
 pub(super) fn models_fetch(rest: &[&str]) -> Result<()> {
+    only_args(rest, &["--manifest", "--dir"], &[])?;
     let manifest =
-        PathBuf::from(opt(rest, "--manifest").unwrap_or("/usr/share/faceauth/models.toml"));
-    let dir = PathBuf::from(opt(rest, "--dir").unwrap_or("/usr/share/faceauth/models"));
+        PathBuf::from(opt(rest, "--manifest")?.unwrap_or("/usr/share/faceauth/models.toml"));
+    let dir = PathBuf::from(opt(rest, "--dir")?.unwrap_or("/usr/share/faceauth/models"));
     let text =
         std::fs::read_to_string(&manifest).with_context(|| manifest.display().to_string())?;
     let doc: toml::Value = toml::from_str(&text)?;

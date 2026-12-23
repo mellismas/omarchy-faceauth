@@ -280,7 +280,7 @@ faceauth enroll [--user NAME] [--label TEXT] [--start distance]      the walk-th
 faceauth enroll [--user NAME] [--label TEXT] --terminal [--poses up,down]
 faceauth enroll [--user NAME] [--label TEXT] --look [--seconds N] [--count N]   one look, no walk-through
 faceauth calibrate [--user NAME] --guided
-faceauth auth [--user NAME] [--socket PATH] [--consent]
+faceauth auth [--user NAME] [--socket PATH] [--consent] [--note TEXT]
 faceauth probe [--user NAME]                   one short look: is a face there, and is it likely you?
 faceauth templates delete [--user NAME]
 faceauth presence on|off [--user NAME] [--away-seconds N]

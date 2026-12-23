@@ -59,7 +59,7 @@ start=$(date +%s)
 n=0; total=${#items[@]}
 for it in "${items[@]}"; do
   n=$((n+1)); text=${it#*:}
-  timeout 14 faceauth auth --user "$user" --consent "FACEAUTH CAL $n/$total: $text" > /dev/null 2>&1
+  timeout 14 faceauth auth --user "$user" --consent --note "FACEAUTH CAL $n/$total: $text" > /dev/null 2>&1
   echo "$n ${it%%:*} recorded"
   sleep 2
 done
