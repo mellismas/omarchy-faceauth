@@ -624,6 +624,7 @@ mod tests {
         let e = format!("{:#}", opened.unwrap_err());
         assert!(e.contains("templates for alice are kept"), "{}", e);
         assert!(e.contains(said), "{}", e);
+        assert!(!e.contains("re-enrol"), "that is what just failed: {}", e);
 
         let _ = std::fs::remove_dir_all(dir);
     }

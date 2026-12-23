@@ -577,7 +577,7 @@ impl Store {
         let opened = match self.load_or_start_over(user) {
             Err(e) if self.is_sealed(user) && is_definitive(&e) => {
                 if let Sealing::Plain(why) = (self.probe)() {
-                    bail!("templates for {} are kept, because this machine cannot open a freshly sealed test value either ({}); try again later: {:#}", user, why, e);
+                    bail!("templates for {} are kept, because this machine cannot open a freshly sealed test value either ({}); try again later: {}", user, why, e.root_cause());
                 }
                 self.load(user)
             }
