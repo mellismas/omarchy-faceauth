@@ -349,17 +349,24 @@ mod tests {
         p
     }
 
+    /// A store that seals, holding a sealed blob for alice, and what it hears
+    /// when it asks the TPM again.
+    fn alice_sealed(name: &str, probe: fn() -> Sealing) -> (PathBuf, Store, PathBuf) {
+        let dir = temp(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open_with_probe(&dir, Sealing::Tpm, probe).unwrap();
+        let sealed = store.sealed_path_for("alice").unwrap();
+        std::fs::write(&sealed, b"a good sealed blob").unwrap();
+        (dir, store, sealed)
+    }
+
     /// The walk-through and the terminal enrolment open the set the same
     /// way: a TPM that timed out keeps the sealed blob and fails the
     /// enrolment; only the tool's verdict on the blob sets it aside (F2,
     /// round-4 C8).
     #[test]
     fn enrolment_keeps_a_sealed_set_the_tpm_could_not_open_in_time() {
-        let dir = temp("openenrol");
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut store = Store::open_with_probe(&dir, Sealing::Tpm, || Sealing::Tpm).unwrap();
-        let sealed = store.sealed_path_for("alice").unwrap();
-        std::fs::write(&sealed, b"a good sealed blob").unwrap();
+        let (dir, mut store, sealed) = alice_sealed("openenrol", || Sealing::Tpm);
 
         store.creds_bin = fake_creds(&dir, "creds-timeout.sh", 124, "");
         let e = store.open_for_enrolment("alice").unwrap_err();
@@ -414,14 +421,9 @@ mod tests {
     /// value too, the fault is the TPM's and the sealed set stays.
     #[test]
     fn enrolment_keeps_a_sealed_set_while_the_tpm_fails_on_a_test_value_too() {
-        let dir = temp("openenrol-lockout");
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut store = Store::open_with_probe(&dir, Sealing::Tpm, || {
+        let (dir, mut store, sealed) = alice_sealed("openenrol-lockout", || {
             Sealing::Plain("TPM probe failed".into())
-        })
-        .unwrap();
-        let sealed = store.sealed_path_for("alice").unwrap();
-        std::fs::write(&sealed, b"a good sealed blob").unwrap();
+        });
         let said = "Failed to unseal secret using TPM2: No locks available";
         store.creds_bin = fake_creds(&dir, "creds-lockout.sh", 1, said);
         let opened = store.open_for_enrolment("alice");
@@ -443,11 +445,7 @@ mod tests {
     /// set gets a second try before it goes aside.
     #[test]
     fn enrolment_tries_a_sealed_set_again_once_a_test_value_opens() {
-        let dir = temp("openenrol-again");
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut store = Store::open_with_probe(&dir, Sealing::Tpm, || Sealing::Tpm).unwrap();
-        let sealed = store.sealed_path_for("alice").unwrap();
-        std::fs::write(&sealed, b"a good sealed blob").unwrap();
+        let (dir, mut store, sealed) = alice_sealed("openenrol-again", || Sealing::Tpm);
         let set = UserTemplates::new("alice", 1000, "glintr100");
         std::fs::write(dir.join("set"), serde_json::to_string(&set).unwrap()).unwrap();
         store.creds_bin = script(
