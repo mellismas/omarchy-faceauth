@@ -45,7 +45,7 @@ impl Sealing {
         {
             Ok(back) if back == b"probe" => Sealing::Tpm,
             Ok(_) => Sealing::Plain("TPM probe round trip returned different bytes".into()),
-            Err(e) => Sealing::Plain(format!("TPM probe failed: {}", e)),
+            Err(e) => Sealing::Plain(format!("TPM probe failed: {:#}", e)),
         }
     }
 
@@ -339,13 +339,12 @@ mod tests {
     /// A credential tool that answers with this script's exit code and
     /// stderr, for driving `open_for_enrolment` through a real unseal.
     fn fake_creds(dir: &Path, name: &str, code: i32, stderr: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
+        script(dir, name, &format!("echo '{}' >&2\nexit {}", stderr, code))
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let p = dir.join(name);
-        std::fs::write(
-            &p,
-            format!("#!/bin/sh\necho '{}' >&2\nexit {}\n", stderr, code),
-        )
-        .unwrap();
+        std::fs::write(&p, format!("#!/bin/sh\n{}\n", body)).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
     }
@@ -430,6 +429,40 @@ mod tests {
         let e = format!("{:#}", opened.unwrap_err());
         assert!(e.contains("templates for alice are kept"), "{}", e);
         assert!(e.contains(said), "{}", e);
+
+        // The TPM has no part in a damaged plaintext file: that error is told
+        // as it is.
+        std::fs::remove_file(&sealed).unwrap();
+        std::fs::write(store.path_for("alice").unwrap(), "{").unwrap();
+        let e = format!("{:#}", store.open_for_enrolment("alice").unwrap_err());
+        assert!(e.starts_with("parse "), "{}", e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The fault can pass between the failed open and the test value, so the
+    /// set gets a second try before it goes aside.
+    #[test]
+    fn enrolment_tries_a_sealed_set_again_once_a_test_value_opens() {
+        let dir = temp("openenrol-again");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::open_with_probe(&dir, Sealing::Tpm, || Sealing::Tpm).unwrap();
+        let sealed = store.sealed_path_for("alice").unwrap();
+        std::fs::write(&sealed, b"a good sealed blob").unwrap();
+        let set = UserTemplates::new("alice", 1000, "glintr100");
+        let (json, tried) = (dir.join("set"), dir.join("tried"));
+        std::fs::write(&json, serde_json::to_string(&set).unwrap()).unwrap();
+        store.creds_bin = script(
+            &dir,
+            "creds-again.sh",
+            &format!(
+                "[ -e {1} ] && exec cat {0}\n: > {1}\necho 'No locks available' >&2\nexit 1",
+                json.display(),
+                tried.display()
+            ),
+        );
+        let opened = store.open_for_enrolment("alice").unwrap();
+        assert_eq!(opened.expect("the set opens").user, "alice");
+        assert!(sealed.exists(), "and stays where it is");
         let _ = std::fs::remove_dir_all(dir);
     }
 
