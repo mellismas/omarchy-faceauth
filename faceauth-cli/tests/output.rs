@@ -465,3 +465,45 @@ fn the_watch_is_not_switched_in_a_config_that_cannot_be_read_or_written() {
         faceauth(&args).is(1, "", &format!("Error: {}\n", error));
     }
 }
+
+/// The tables `faceauth sweep` prints, per yaw, nose pitch and roll bin.
+#[cfg(feature = "dev-tools")]
+#[test]
+fn the_sweep_prints_a_table_per_angle() {
+    let frame = |score: f32, yaw: f32, nose_pitch: f32, roll: f32| {
+        json!({ "t": 0.0, "score": score, "template": 0, "yaw": yaw, "pitch": 0.0,
+                "nose_pitch": nose_pitch, "roll": roll, "face_px": 90.0 })
+    };
+    let (request, run) = asked(
+        &["sweep", "--seconds", "0", "--threshold", "0.4"],
+        json!({ "result": "sweep", "templates": 3, "elapsed_ms": 1500, "frames": [
+            frame(0.75, 0.0, 0.5, 0.0),
+            frame(0.5, 0.02, 0.5, 4.0),
+            frame(0.25, -0.3, 0.7, -12.0),
+            frame(0.75, -0.3, 0.7, -11.0),
+        ] }),
+    );
+    assert_eq!(request, json!({ "user": "mike", "sweep_seconds": 0.0 }));
+    assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""));
+    // The cues come from a thread of their own, at any point in between.
+    let lines: Vec<&str> = run
+        .stdout
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with(">>> "))
+        .collect();
+    assert_eq!(
+        lines[1..],
+        [
+            "4 frames in 1.5 s against 3 templates; threshold 0.40",
+            "   yaw frames    min   mean    max  pass",
+            "  -0.3      2  0.250  0.500  0.750   50%",
+            "   0.0      2  0.500  0.625  0.750  100%",
+            "npitch frames    min   mean  pass",
+            "   0.5      2  0.500  0.625  100%",
+            "   0.7      2  0.250  0.500   50%",
+            "  roll frames    min   mean  pass",
+            "   -10      2  0.250  0.500   50%",
+            "     0      2  0.500  0.625  100%",
+        ]
+    );
+}

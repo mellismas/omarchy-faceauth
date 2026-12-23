@@ -34,6 +34,54 @@ impl Window {
     }
 }
 
+/// The raw-frame window under a face box given in oriented coordinates:
+/// the orientation (transpose, flip x, flip y) is undone on the box's two
+/// corners and the result cut to the raw frame of `raw_w` x `raw_h`. It is
+/// at least a pixel each way, unless the box starts past the frame's edge.
+pub fn metering_window(
+    bbox: [f32; 4],
+    raw_w: usize,
+    raw_h: usize,
+    orientation: [bool; 3],
+) -> Window {
+    let (rw, rh) = (raw_w as f32, raw_h as f32);
+    let [bx, by, bw, bh] = bbox;
+    let (ox0, oy0, ox1, oy1) = (
+        bx.max(0.0),
+        by.max(0.0),
+        (bx + bw).max(0.0),
+        (by + bh).max(0.0),
+    );
+    let [t, fx, fy] = orientation;
+    // Undo the orientation: oriented (ox, oy) came from raw (x, y).
+    let back = |ox: f32, oy: f32| -> (f32, f32) {
+        let (ow, oh) = if t { (rh, rw) } else { (rw, rh) };
+        let (mut x, mut y) = (ox, oy);
+        if fx {
+            x = ow - 1.0 - x;
+        }
+        if fy {
+            y = oh - 1.0 - y;
+        }
+        if t {
+            (y, x)
+        } else {
+            (x, y)
+        }
+    };
+    let (ax, ay) = back(ox0, oy0);
+    let (bx2, by2) = back(ox1, oy1);
+    let (x0, x1) = (ax.min(bx2).max(0.0) as usize, ax.max(bx2).max(0.0) as usize);
+    let (y0, y1) = (ay.min(by2).max(0.0) as usize, ay.max(by2).max(0.0) as usize);
+    Window {
+        x0,
+        y0,
+        x1: x1.max(x0 + 1),
+        y1: y1.max(y0 + 1),
+    }
+    .clamp(raw_w, raw_h)
+}
+
 /// What the meter saw: mean level above black as a fraction of the range,
 /// and the fraction of window pixels at or above the saturation level.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -180,6 +228,27 @@ impl AutoExposure {
         }
         let next = self.exposure.step(f, &self.limits);
         (next != self.exposure).then_some(next)
+    }
+
+    /// `observe` a frame in `window`, cut to the frame, or in the centre
+    /// window without one. A setting it asks for goes to `set`, which
+    /// writes it to the sensor, and is recorded and returned once written.
+    pub fn track(
+        &mut self,
+        px: &[u16],
+        (width, height): (usize, usize),
+        window: Option<Window>,
+        set: impl FnOnce(Exposure) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<Exposure>> {
+        let win = window
+            .unwrap_or_else(|| Window::centre(width, height))
+            .clamp(width, height);
+        let next = self.observe(px, width, win);
+        if let Some(next) = next {
+            set(next)?;
+            self.exposure = next;
+        }
+        Ok(next)
     }
 }
 
@@ -638,6 +707,66 @@ mod tests {
             "a second frame inside the interval is not metered"
         );
         assert!(ae.metering.mean < AE_TARGET);
+    }
+
+    /// A stepper due to step, on a frame dark but for a bright centre.
+    fn due() -> (AutoExposure, Vec<u16>) {
+        let start = Exposure {
+            exposure: 500,
+            gain: 16,
+            dgain: 1.0,
+        };
+        let mut ae = AutoExposure::new(start, IR_LIMITS);
+        ae.last_step = None;
+        let mut px = vec![0u16; 100 * 100];
+        let centre = Window::centre(100, 100);
+        for y in centre.y0..centre.y1 {
+            px[y * 100 + centre.x0..y * 100 + centre.x1].fill(900);
+        }
+        (ae, px)
+    }
+
+    #[test]
+    fn tracking_writes_a_step_then_records_it() {
+        // No window: the bright centre darkens.
+        let (mut ae, px) = due();
+        let mut written = Vec::new();
+        let set = |e| {
+            written.push(e);
+            Ok(())
+        };
+        let next = ae.track(&px, (100, 100), None, set).unwrap().unwrap();
+        assert_eq!(next.exposure, 400);
+        assert_eq!((written, ae.exposure), (vec![next], next));
+        // Inside the interval nothing is metered or written.
+        let again = ae
+            .track(&px, (100, 100), None, |_| panic!("not due"))
+            .unwrap();
+        assert_eq!((again, ae.exposure), (None, next));
+
+        // A window over the dark edge brightens, cut where it runs off.
+        let (mut ae, px) = due();
+        let edge = Window {
+            x0: 80,
+            y0: 0,
+            x1: 180,
+            y1: 140,
+        };
+        let next = ae
+            .track(&px, (100, 100), Some(edge), |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.exposure, 626);
+    }
+
+    #[test]
+    fn a_setting_the_sensor_refuses_is_not_recorded() {
+        let (mut ae, px) = due();
+        let before = ae.exposure;
+        let e = ae.track(&px, (100, 100), None, |_| anyhow::bail!("no such control"));
+        assert_eq!(e.unwrap_err().to_string(), "no such control");
+        assert_eq!(ae.exposure, before);
+        assert!(ae.metering.mean > AE_TARGET, "the frame was metered");
     }
 
     #[test]

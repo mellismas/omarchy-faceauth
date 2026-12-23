@@ -10,7 +10,7 @@
 
 use super::args::values_given;
 use super::*;
-use faceauth_camera::calib::{self, Exposure, Window};
+use faceauth_camera::calib::{self, metering_window, Exposure, Window};
 use faceauth_camera::unpack::{bayer_reduce, BayerOrder};
 use faceauth_camera::{Camera, Frame, Illuminator};
 use std::io::Write;
@@ -187,11 +187,7 @@ fn run(argv: &[&str]) -> Result<()> {
                 "yaw", "frames", "min", "mean", "max", "pass"
             );
             for (b, v) in &bins {
-                let n = v.len() as f32;
-                let mean = v.iter().sum::<f32>() / n;
-                let min = v.iter().cloned().fold(1.0, f32::min);
-                let max = v.iter().cloned().fold(-1.0, f32::max);
-                let pass = v.iter().filter(|s| **s >= threshold).count() as f32 / n * 100.0;
+                let (mean, min, max, pass) = bin_stats(v, threshold);
                 println!(
                     "{:>6.1} {:>6} {:>6.3} {:>6.3} {:>6.3} {:>4.0}%",
                     *b as f32 / 10.0,
@@ -214,10 +210,7 @@ fn run(argv: &[&str]) -> Result<()> {
                 "npitch", "frames", "min", "mean", "pass"
             );
             for (b, v) in &pbins {
-                let n = v.len() as f32;
-                let mean = v.iter().sum::<f32>() / n;
-                let min = v.iter().cloned().fold(1.0, f32::min);
-                let pass = v.iter().filter(|s| **s >= threshold).count() as f32 / n * 100.0;
+                let (mean, min, _, pass) = bin_stats(v, threshold);
                 println!(
                     "{:>6.1} {:>6} {:>6.3} {:>6.3} {:>4.0}%",
                     *b as f32 / 10.0,
@@ -239,10 +232,7 @@ fn run(argv: &[&str]) -> Result<()> {
                 "roll", "frames", "min", "mean", "pass"
             );
             for (b, v) in &rbins {
-                let n = v.len() as f32;
-                let mean = v.iter().sum::<f32>() / n;
-                let min = v.iter().cloned().fold(1.0, f32::min);
-                let pass = v.iter().filter(|s| **s >= threshold).count() as f32 / n * 100.0;
+                let (mean, min, _, pass) = bin_stats(v, threshold);
                 println!(
                     "{:>6} {:>6} {:>6.3} {:>6.3} {:>4.0}%",
                     b,
@@ -314,6 +304,17 @@ fn run(argv: &[&str]) -> Result<()> {
     }
 }
 
+/// The mean, lowest and highest score of a sweep's bin, and the percentage
+/// of its frames at or over `threshold`.
+fn bin_stats(scores: &[f32], threshold: f32) -> (f32, f32, f32, f32) {
+    let n = scores.len() as f32;
+    let mean = scores.iter().sum::<f32>() / n;
+    let min = scores.iter().cloned().fold(1.0, f32::min);
+    let max = scores.iter().cloned().fold(-1.0, f32::max);
+    let pass = scores.iter().filter(|s| **s >= threshold).count() as f32 / n * 100.0;
+    (mean, min, max, pass)
+}
+
 struct Loop {
     /// Metering window in raw frame coordinates; None = centre window.
     window: Option<Window>,
@@ -323,8 +324,6 @@ struct Loop {
     /// The camera crate's own exposure loop, the one the daemon runs, so
     /// the bring-up tools meter the way the daemon does (J10).
     ae: calib::AutoExposure,
-    exposure: Exposure,
-    metering: calib::Metering,
     /// Hold the exposure where it started instead of metering: for a frame
     /// meant to look like the gate's own, which freezes exposure too.
     fixed: bool,
@@ -343,8 +342,6 @@ impl Loop {
             frame: Frame::new(0, 0),
             frames: 0,
             ae,
-            exposure: start,
-            metering: Default::default(),
             fixed: false,
         })
     }
@@ -356,16 +353,9 @@ impl Loop {
         }
         self.frames += 1;
         if !self.fixed {
-            let w = self
-                .window
-                .unwrap_or_else(|| Window::centre(self.frame.width, self.frame.height))
-                .clamp(self.frame.width, self.frame.height);
-            if let Some(next) = self.ae.observe(&self.frame.px, self.frame.width, w) {
-                self.cam.set_exposure(next)?;
-                self.ae.exposure = next;
-                self.exposure = next;
-            }
-            self.metering = self.ae.metering;
+            let size = (self.frame.width, self.frame.height);
+            let set = |e| self.cam.set_exposure(e);
+            self.ae.track(&self.frame.px, size, self.window, set)?;
         }
         Ok(true)
     }
@@ -477,22 +467,12 @@ fn cam_test(rest: &[&str]) -> Result<()> {
             }
         }
         if ir_loop.frames % 15 == 0 && ir_loop.frame.width > 0 {
-            ir_black = calib::percentile(&ir_loop.frame.px, 7, 0.005);
-            ir_white = calib::percentile(&ir_loop.frame.px, 7, 0.995);
+            (ir_black, ir_white) = stretch_points(&ir_loop.frame.px);
         }
         if let Some(r) = rgb_loop.as_mut() {
             if r.frames % 15 == 0 && r.frame.width > 0 {
                 rgb_black = calib::percentile(&r.frame.px, 13, 0.005);
-                let n = (r.frame.width / 2) * (r.frame.height / 2);
-                rgb_reduced.resize(n, [0.0; 3]);
-                bayer_reduce(
-                    &r.frame.px,
-                    r.frame.width,
-                    r.frame.height,
-                    BayerOrder::Bggr,
-                    rgb_black,
-                    &mut rgb_reduced,
-                );
+                reduce_rgb(&r.frame, rgb_black, &mut rgb_reduced);
                 wb.update(&rgb_reduced, 1023.0 - rgb_black as f64);
             }
         }
@@ -504,26 +484,26 @@ fn cam_test(rest: &[&str]) -> Result<()> {
                 el,
                 ir_loop.frames,
                 ir_loop.frames as f64 / el,
-                ir_loop.exposure.exposure,
-                ir_loop.exposure.gain,
-                ir_loop.exposure.dgain,
+                ir_loop.ae.exposure.exposure,
+                ir_loop.ae.exposure.gain,
+                ir_loop.ae.exposure.dgain,
                 ir_black,
                 ir_white,
-                ir_loop.metering.mean,
-                ir_loop.metering.clip
+                ir_loop.ae.metering.mean,
+                ir_loop.ae.metering.clip
             );
             if let Some(r) = &rgb_loop {
                 line += &format!(
                     " | RGB {:4} fr ({:4.1} fps) exp={:4} dg={:.2} blk={} wb={:.2}/{:.2} meter {:.2}/{:.2}",
                     r.frames,
                     r.frames as f64 / el,
-                    r.exposure.exposure,
-                    r.exposure.dgain,
+                    r.ae.exposure.exposure,
+                    r.ae.exposure.dgain,
                     rgb_black,
                     wb.wr,
                     wb.wb,
-                    r.metering.mean,
-                    r.metering.clip
+                    r.ae.metering.mean,
+                    r.ae.metering.clip
                 );
             }
             if let Some(i) = &illum {
@@ -541,23 +521,14 @@ fn cam_test(rest: &[&str]) -> Result<()> {
         write_pgm(&dir.join("ir.pgm"), f.width, f.height, &grey)?;
         if let Some(r) = &rgb_loop {
             let (w2, h2) = (r.frame.width / 2, r.frame.height / 2 - 1);
-            let n = (r.frame.width / 2) * (r.frame.height / 2);
-            rgb_reduced.resize(n, [0.0; 3]);
-            bayer_reduce(
-                &r.frame.px,
-                r.frame.width,
-                r.frame.height,
-                BayerOrder::Bggr,
-                rgb_black,
-                &mut rgb_reduced,
-            );
+            reduce_rgb(&r.frame, rgb_black, &mut rgb_reduced);
             let mut out = vec![[0u8; 3]; w2 * h2];
             calib::rgb_to_rgb8(
                 &rgb_reduced[..w2 * h2],
                 rgb_black,
                 1023,
                 wb,
-                r.exposure.dgain,
+                r.ae.exposure.dgain,
                 calib::RGB_LOOK,
                 &mut out,
             );
@@ -573,6 +544,38 @@ fn cam_test(rest: &[&str]) -> Result<()> {
         r.cam.stop()?;
     }
     Ok(())
+}
+
+/// The reference IR sensor's mounting: transpose plus both flips brings the
+/// face upright.
+const UPRIGHT: [bool; 3] = [true; 3];
+
+/// The IR frame's black and white points for the 8-bit stretch.
+fn stretch_points(px: &[u16]) -> (u16, u16) {
+    (
+        calib::percentile(px, 7, 0.005),
+        calib::percentile(px, 7, 0.995),
+    )
+}
+
+/// A raw IR frame as the engine takes it: stretched to 8 bits with no look
+/// of its own, and turned upright.
+fn upright_grey(f: &Frame, black: u16, white: u16) -> faceauth_engine::Grey {
+    let neutral = calib::IrLook {
+        dgain: 1.0,
+        brightness: 0.0,
+        contrast: 1.0,
+    };
+    let mut g8 = faceauth_engine::Grey::new(f.width, f.height);
+    calib::ir_to_grey8(&f.px, black, white, neutral, &mut g8.data);
+    let [transpose, flip_x, flip_y] = UPRIGHT;
+    g8.oriented(transpose, flip_x, flip_y)
+}
+
+/// The reference RGB sensor's frame, one colour per Bayer block.
+fn reduce_rgb(f: &Frame, black: u16, out: &mut Vec<[f32; 3]>) {
+    out.resize((f.width / 2) * (f.height / 2), [0.0; 3]);
+    bayer_reduce(&f.px, f.width, f.height, BayerOrder::Bggr, black, out);
 }
 
 fn write_pgm(path: &PathBuf, w: usize, h: usize, data: &[u8]) -> Result<()> {
@@ -705,27 +708,18 @@ fn engine_live(rest: &[&str]) -> Result<()> {
     let mut n = 0usize;
     let mut sum_ms = 0f64;
     let mut best_crop: Option<(f32, Grey)> = None;
-    let neutral = calib::IrLook {
-        dgain: 1.0,
-        brightness: 0.0,
-        contrast: 1.0,
-    };
     while t0.elapsed() < Duration::from_secs(seconds) {
         if !lp.tick()? {
             continue;
         }
         if lp.frames % 15 == 0 {
-            black = calib::percentile(&lp.frame.px, 7, 0.005);
-            white = calib::percentile(&lp.frame.px, 7, 0.995);
+            (black, white) = stretch_points(&lp.frame.px);
         }
         if lp.frames % 5 != 0 {
             continue;
         }
         let f = &lp.frame;
-        let mut g8 = Grey::new(f.width, f.height);
-        calib::ir_to_grey8(&f.px, black, white, neutral, &mut g8.data);
-        // Reference IR sensor mounting: transpose plus both flips brings the face upright.
-        let img = g8.oriented(true, true, true);
+        let img = upright_grey(f, black, white);
         let t = Instant::now();
         let faces = p.analyse(&img, 0.5, 1)?;
         let ms = t.elapsed().as_secs_f64() * 1e3;
@@ -736,33 +730,13 @@ fn engine_live(rest: &[&str]) -> Result<()> {
                 "t={:4.1}s no face ({:.0} ms) exp={} gain={}",
                 t0.elapsed().as_secs_f64(),
                 ms,
-                lp.exposure.exposure,
-                lp.exposure.gain
+                lp.ae.exposure.exposure,
+                lp.ae.exposure.gain
             );
             continue;
         };
-        // Meter on the face: map the oriented-frame box back to raw sensor coordinates
-        // (orientation was transpose + both flips: raw x = W-1-oy, raw y = H-1-ox).
-        {
-            let (rw, rh) = (f.width as f32, f.height as f32);
-            let [bx, by, bw, bh] = face.bbox;
-            let (ox0, oy0, ox1, oy1) = (
-                bx.max(0.0),
-                by.max(0.0),
-                (bx + bw).max(0.0),
-                (by + bh).max(0.0),
-            );
-            let x0 = (rw - 1.0 - oy1).max(0.0) as usize;
-            let x1 = (rw - 1.0 - oy0).max(0.0) as usize;
-            let y0 = (rh - 1.0 - ox1).max(0.0) as usize;
-            let y1 = (rh - 1.0 - ox0).max(0.0) as usize;
-            lp.window = Some(Window {
-                x0,
-                y0,
-                x1: x1.max(x0 + 1),
-                y1: y1.max(y0 + 1),
-            });
-        }
+        // Meter on the face.
+        lp.window = Some(metering_window(face.bbox, f.width, f.height, UPRIGHT));
         let e = face.embedding.clone().unwrap();
         let sim_prev = last.as_ref().map(|l| faceauth_engine::cosine(l, &e));
         let sim_first = first.as_ref().map(|l| faceauth_engine::cosine(l, &e));
@@ -771,7 +745,7 @@ fn engine_live(rest: &[&str]) -> Result<()> {
             t0.elapsed().as_secs_f64(), face.score, face.bbox[2], face.bbox[3], face.bbox[0], face.bbox[1], ms,
             sim_prev.map(|s| format!("{:.3}", s)).unwrap_or("-".into()),
             sim_first.map(|s| format!("{:.3}", s)).unwrap_or("-".into()),
-            lp.exposure.exposure, lp.exposure.gain, lp.metering.mean
+            lp.ae.exposure.exposure, lp.ae.exposure.gain, lp.ae.metering.mean
         );
         if first.is_none() {
             first = Some(e.clone());
@@ -828,7 +802,6 @@ fn capture_burst(
     quiet: bool,
     spacing_ms: u64,
 ) -> Result<Vec<Sample>> {
-    use faceauth_engine::Grey;
     let g = faceauth_camera::ipu3::probe()?.ok_or_else(|| anyhow!("no IPU3 graph"))?;
     let ir = g.ir_sensor().ok_or_else(|| anyhow!("no IR sensor"))?;
     let (iw, ih) = g.configure(ir, None)?;
@@ -847,11 +820,6 @@ fn capture_burst(
     }
     let t0 = Instant::now();
     let (mut black, mut white) = (0u16, 1023u16);
-    let neutral = calib::IrLook {
-        dgain: 1.0,
-        brightness: 0.0,
-        contrast: 1.0,
-    };
     let mut out: Vec<Sample> = Vec::new();
     let mut seen = 0usize;
     let mut last_sample = Instant::now();
@@ -860,40 +828,18 @@ fn capture_burst(
             continue;
         }
         if lp.frames % 15 == 0 {
-            black = calib::percentile(&lp.frame.px, 7, 0.005);
-            white = calib::percentile(&lp.frame.px, 7, 0.995);
+            (black, white) = stretch_points(&lp.frame.px);
         }
         // Let the exposure settle for the first second, then sample every third frame.
         if t0.elapsed() < Duration::from_millis(1000) || lp.frames % 3 != 0 {
             continue;
         }
         let f = &lp.frame;
-        let mut g8 = Grey::new(f.width, f.height);
-        calib::ir_to_grey8(&f.px, black, white, neutral, &mut g8.data);
-        let img = g8.oriented(true, true, true);
+        let img = upright_grey(f, black, white);
         let faces = p.analyse(&img, min_score, 1)?;
         let Some(face) = faces.first() else { continue };
         seen += 1;
-        {
-            let (rw, rh) = (f.width as f32, f.height as f32);
-            let [bx, by, bw, bh] = face.bbox;
-            let (ox0, oy0, ox1, oy1) = (
-                bx.max(0.0),
-                by.max(0.0),
-                (bx + bw).max(0.0),
-                (by + bh).max(0.0),
-            );
-            let x0 = (rw - 1.0 - oy1).max(0.0) as usize;
-            let x1 = (rw - 1.0 - oy0).max(0.0) as usize;
-            let y0 = (rh - 1.0 - ox1).max(0.0) as usize;
-            let y1 = (rh - 1.0 - ox0).max(0.0) as usize;
-            lp.window = Some(Window {
-                x0,
-                y0,
-                x1: x1.max(x0 + 1),
-                y1: y1.max(y0 + 1),
-            });
-        }
+        lp.window = Some(metering_window(face.bbox, f.width, f.height, UPRIGHT));
         // Skip frames before the face-box metering has had a chance to act, and
         // space samples out so an enrolment covers different poses.
         if seen <= 2
@@ -909,8 +855,8 @@ fn capture_burst(
                 out.len() + 1,
                 face.score,
                 face.bbox[2],
-                lp.exposure.exposure,
-                lp.exposure.gain
+                lp.ae.exposure.exposure,
+                lp.ae.exposure.gain
             );
         }
         out.push(Sample {
@@ -1064,7 +1010,7 @@ fn verify(rest: &[&str]) -> Result<()> {
 /// on a flat print the albedo cancels and the ratio is smooth, on a face the
 /// geometry does not cancel and the ratio carries the relief.
 fn liveness_capture(rest: &[&str]) -> Result<()> {
-    use faceauth_engine::{align, Grey};
+    use faceauth_engine::{align, liveness::flash_at, Grey};
     let dir = models_dir(rest);
     let label = opt(rest, "--label").unwrap_or("unlabelled").to_string();
     let save = PathBuf::from(opt(rest, "--save").ok_or_else(|| anyhow!("--save DIR"))?);
@@ -1089,48 +1035,24 @@ fn liveness_capture(rest: &[&str]) -> Result<()> {
     )?;
     illum.set(true)?;
     let settle = Instant::now();
-    let neutral = calib::IrLook {
-        dgain: 1.0,
-        brightness: 0.0,
-        contrast: 1.0,
-    };
     while settle.elapsed() < Duration::from_millis(5000) {
         if !lp.tick()? || lp.frames % 5 != 0 {
             continue;
         }
         let f = &lp.frame;
-        let mut g8 = Grey::new(f.width, f.height);
-        calib::ir_to_grey8(&f.px, 0, 1023, neutral, &mut g8.data);
-        let img = g8.oriented(true, true, true);
+        let img = upright_grey(f, 0, 1023);
         if let Some(face) = p
             .detector
             .detect(&img, 0.5)?
             .into_iter()
             .max_by(|a, b| a.score.total_cmp(&b.score))
         {
-            let (rw, rh) = (f.width as f32, f.height as f32);
-            let [bx, by, bw, bh] = face.bbox;
-            let (ox0, oy0, ox1, oy1) = (
-                bx.max(0.0),
-                by.max(0.0),
-                (bx + bw).max(0.0),
-                (by + bh).max(0.0),
-            );
-            let x0 = (rw - 1.0 - oy1).max(0.0) as usize;
-            let x1 = (rw - 1.0 - oy0).max(0.0) as usize;
-            let y0 = (rh - 1.0 - ox1).max(0.0) as usize;
-            let y1 = (rh - 1.0 - ox0).max(0.0) as usize;
-            lp.window = Some(Window {
-                x0,
-                y0,
-                x1: x1.max(x0 + 1),
-                y1: y1.max(y0 + 1),
-            });
+            lp.window = Some(metering_window(face.bbox, f.width, f.height, UPRIGHT));
         }
     }
     println!(
         "exposure settled at {} gain {} (face-box mean {:.2})",
-        lp.exposure.exposure, lp.exposure.gain, lp.metering.mean
+        lp.ae.exposure.exposure, lp.ae.exposure.gain, lp.ae.metering.mean
     );
     illum.set_pattern(0xaa)?;
     let t0 = Instant::now();
@@ -1240,58 +1162,7 @@ fn liveness_capture(rest: &[&str]) -> Result<()> {
         };
         let glint_r = glint(face.landmarks[0][0], face.landmarks[0][1]);
         let glint_l = glint(face.landmarks[1][0], face.landmarks[1][1]);
-        // Full-resolution cues on the flash response (lit minus unlit) of the oriented frame.
-        let (fw, fh) = (lit.width, lit.height);
-        let flash_at = |x: i32, y: i32| -> f32 {
-            if x < 0 || y < 0 || x >= fw as i32 || y >= fh as i32 {
-                return 0.0;
-            }
-            let i = y as usize * fw + x as usize;
-            (lit.data[i] as f32 - unlit.data[i] as f32).max(0.0)
-        };
-        let [bx, by, bw, bh] = face.bbox;
-        let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
-        // Face region: the inner 70% of the box. Surround: a ring from 1.4x to 2.0x the
-        // box, which on a real head is the space beside the ears and above the hair.
-        let mean_region = |scale_lo: f32, scale_hi: f32| -> f32 {
-            let (mut s, mut n) = (0f32, 0usize);
-            let (rx_lo, ry_lo, rx_hi, ry_hi) = (
-                bw * scale_lo / 2.0,
-                bh * scale_lo / 2.0,
-                bw * scale_hi / 2.0,
-                bh * scale_hi / 2.0,
-            );
-            let (x0, x1) = (
-                (cx - rx_hi).max(0.0) as i32,
-                (cx + rx_hi).min(fw as f32 - 1.0) as i32,
-            );
-            let (y0, y1) = (
-                (cy - ry_hi).max(0.0) as i32,
-                (cy + ry_hi).min(fh as f32 - 1.0) as i32,
-            );
-            let mut y = y0;
-            while y <= y1 {
-                let mut x = x0;
-                while x <= x1 {
-                    let inside_lo =
-                        ((x as f32 - cx).abs() < rx_lo) && ((y as f32 - cy).abs() < ry_lo);
-                    if !inside_lo {
-                        s += flash_at(x, y);
-                        n += 1;
-                    }
-                    x += 2;
-                }
-                y += 2;
-            }
-            if n == 0 {
-                0.0
-            } else {
-                s / n as f32
-            }
-        };
-        let face_flash = mean_region(0.0, 0.7);
-        let ring_flash = mean_region(1.4, 2.0);
-        let _ = (face_flash, ring_flash);
+        let bw = face.bbox[2];
         // Glint at native resolution: brightest flash pixel within 5 px of each eye
         // landmark over the mean of that neighbourhood.
         let glint_native = |ex: f32, ey: f32| -> f32 {
@@ -1299,7 +1170,7 @@ fn liveness_capture(rest: &[&str]) -> Result<()> {
             let (mut mx, mut sum, mut cnt) = (0f32, 0f32, 0usize);
             for dy in -5..=5 {
                 for dx in -5..=5 {
-                    let v = flash_at(cx + dx, cy + dy);
+                    let v = flash_at(lit, unlit, cx + dx, cy + dy);
                     mx = mx.max(v);
                     sum += v;
                     cnt += 1;
@@ -1311,15 +1182,15 @@ fn liveness_capture(rest: &[&str]) -> Result<()> {
             lit,
             unlit,
             &face,
-            lp.exposure.exposure,
-            lp.exposure.gain.max(16),
+            lp.ae.exposure.exposure,
+            lp.ae.exposure.gain.max(16),
         );
         let surround = fr.surround;
         let reflectance = fr.reflectance;
         let gn_r = glint_native(face.landmarks[0][0], face.landmarks[0][1]);
         let gn_l = glint_native(face.landmarks[1][0], face.landmarks[1][1]);
         pairs += 1;
-        println!("pair {:2} lit {:5.1} gain {:4.2} ratio_hp {:.4} diff_hp {:.4} glint {:.2}/{:.2} native {:.2}/{:.2} surround {:.3} refl {:.4} face {:.0}px exp {} verdict {:?}", pairs, lm, flash_gain, ratio_hp, diff_hp, glint_r, glint_l, gn_r, gn_l, surround, reflectance, bw, lp.exposure.exposure, fr.verdict());
+        println!("pair {:2} lit {:5.1} gain {:4.2} ratio_hp {:.4} diff_hp {:.4} glint {:.2}/{:.2} native {:.2}/{:.2} surround {:.3} refl {:.4} face {:.0}px exp {} verdict {:?}", pairs, lm, flash_gain, ratio_hp, diff_hp, glint_r, glint_l, gn_r, gn_l, surround, reflectance, bw, lp.ae.exposure.exposure, fr.verdict());
         csv += &format!(
             "{},{},{:.1},{:.1},{:.3},{:.4},{:.4},{:.2},{:.2},{:.2},{:.2},{:.3},{:.4},{:.0},{}\n",
             label,
@@ -1336,7 +1207,7 @@ fn liveness_capture(rest: &[&str]) -> Result<()> {
             surround,
             reflectance,
             bw,
-            lp.exposure.exposure
+            lp.ae.exposure.exposure
         );
         if pairs <= 3 {
             lit_c.write_pgm(save.join(format!("{}-{}-lit.pgm", label, pairs)))?;
@@ -1378,5 +1249,41 @@ fn dev_store(dir: &str) -> Result<faceauth_daemon::store::Store> {
         Store::open(dir)
     } else {
         Store::open_with(dir, Sealing::Plain("development store, not root".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(width: usize, height: usize, px: &[u16]) -> Frame {
+        let mut f = Frame::new(width, height);
+        f.px.copy_from_slice(px);
+        f
+    }
+
+    #[test]
+    fn the_stretch_points_read_every_seventh_pixel() {
+        let mut px = vec![1023u16; 300 * 7];
+        for (i, v) in px.iter_mut().step_by(7).enumerate() {
+            *v = 10 + i as u16;
+        }
+        assert_eq!(stretch_points(&px), (10, 307));
+    }
+
+    #[test]
+    fn an_ir_frame_is_stretched_and_turned_upright() {
+        let f = frame(3, 2, &[0, 250, 500, 750, 1000, 625]);
+        let g = upright_grey(&f, 0, 1000);
+        assert_eq!((g.width, g.height), (2, 3));
+        assert_eq!(g.data, [159, 128, 255, 64, 191, 0]);
+    }
+
+    #[test]
+    fn an_rgb_frame_reduces_to_one_colour_per_block() {
+        let f = frame(4, 2, &[100, 60, 200, 70, 80, 300, 90, 400]);
+        let mut out = vec![[9.0; 3]; 5];
+        reduce_rgb(&f, 10, &mut out);
+        assert_eq!(out, [[290.0, 60.0, 90.0], [390.0, 70.0, 190.0]]);
     }
 }
