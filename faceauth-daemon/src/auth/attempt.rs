@@ -79,7 +79,7 @@ impl Authenticator {
                 i.set(true)?;
             }
             let device = cap.identity.clone();
-            let deadline = Duration::from_secs_f32(crate::server::sweep_seconds(seconds));
+            let deadline = Duration::from_secs_f32(seconds);
             let mut frames = Vec::new();
             while t0.elapsed() < deadline {
                 let Some(img) = cap.next(Duration::from_secs(2))? else {

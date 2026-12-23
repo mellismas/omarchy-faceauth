@@ -682,6 +682,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The same set sealed is set aside by the enrolment itself, so its error
+    /// asks for nothing else.
+    #[test]
+    fn a_sealed_set_that_is_not_for_this_store_only_needs_an_enrolment() {
+        for (name, user, version) in [("sealed-later", "alice", 2), ("sealed-foreign", "bob", 1)] {
+            let (dir, mut store, sealed) = alice_sealed(name, || Sealing::Tpm);
+            store.creds_bin = script(&dir, "creds-echo.sh", "cat");
+            let mut set = UserTemplates::new(user, 1000, "glintr100");
+            set.version = version;
+            std::fs::write(&sealed, serde_json::to_vec(&set).unwrap()).unwrap();
+            let e = store.load("alice").unwrap_err().to_string();
+            assert!(e.ends_with("; re-enrol"), "{}", e);
+            assert!(store.open_for_enrolment("alice").unwrap().is_none());
+            assert!(!sealed.exists(), "set aside");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     /// The fault can pass between the failed open and the test value, so the
     /// set gets a second try before it goes aside.
     #[test]

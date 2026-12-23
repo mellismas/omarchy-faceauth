@@ -154,8 +154,17 @@ pub enum Step {
     Round(usize),
 }
 
-/// The names `--start` takes, as help lists them.
-pub(super) const STARTS: [&str; 6] = ["welcome", "distance", "range", "path", "hold", "gestures"];
+/// The names `--start` takes. A development build also takes `record`.
+const STARTS: [&str; 6] = ["welcome", "distance", "range", "path", "hold", "gestures"];
+
+/// The error for a `--start` that names no step.
+pub(super) fn unknown_start(asked: &str) -> String {
+    format!(
+        "unknown start step {:?}: --start takes any of {}",
+        asked,
+        STARTS.join(", ")
+    )
+}
 
 impl Step {
     pub(super) fn name(self) -> &'static str {
@@ -363,6 +372,10 @@ mod tests {
         for name in STARTS {
             assert!(Step::from_start(Some(name)).is_some(), "{}", name);
         }
+        assert_eq!(
+            unknown_start("chin"),
+            "unknown start step \"chin\": --start takes any of welcome, distance, range, path, hold, gestures"
+        );
         assert_eq!(
             Step::from_start(Some("bridge")),
             Some(Step::Bridge),

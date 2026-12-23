@@ -567,7 +567,7 @@ pub(super) fn handle(
         return reply(&mut stream, &outcome);
     }
     #[cfg(feature = "dev-tools")]
-    if let Some(seconds) = req.sweep_seconds {
+    if let Some(seconds) = req.sweep_seconds.map(sweep_seconds) {
         // Scores per frame: root only, like every other reply that carries them.
         if cred.uid() != 0 {
             log::warn!(
