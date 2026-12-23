@@ -53,15 +53,18 @@ fn value<'a>(key: &str, next: Option<&&'a str>) -> Result<&'a str> {
     }
 }
 
-/// Refuse anything but `options`, each with its value, and `switches`: a
-/// misspelt `--user`, or a bare name in its place, must not fall through to
-/// the default user, and a misspelt `--dismiss` must not read as a password
-/// answer (J23).
+/// Refuse anything but `options`, each once and with its value, and
+/// `switches`: a misspelt `--user`, or a bare name in its place, must not
+/// fall through to the default user, and a misspelt `--dismiss` must not
+/// read as a password answer (J23).
 pub(super) fn only_args(rest: &[&str], options: &[&str], switches: &[&str]) -> Result<()> {
-    let mut args = rest.iter();
-    while let Some(a) = args.next() {
+    let mut args = rest.iter().enumerate();
+    while let Some((i, a)) = args.next() {
         if options.contains(a) {
-            value(a, args.next())?;
+            value(a, args.next().map(|(_, v)| v))?;
+            if rest[..i].contains(a) {
+                bail!("{} is given twice", a);
+            }
         } else if a.starts_with('-') && !switches.contains(a) {
             bail!("unknown flag {}", a);
         } else if !switches.contains(a) {

@@ -82,6 +82,19 @@ fn main() -> Result<()> {
                 ],
                 &["--guided", "--terminal", "--look"],
             )?;
+            let own: &[&str] = if rest.contains(&"--terminal") {
+                &["--poses"]
+            } else if rest.contains(&"--look") {
+                &["--look", "--seconds", "--count"]
+            } else {
+                &["--start"]
+            };
+            if let Some(other) = ["--look", "--poses", "--start", "--seconds", "--count"]
+                .iter()
+                .find(|o| rest.contains(o) && !own.contains(o))
+            {
+                bail!("{} does not go with this form of enroll", other);
+            }
             let socket =
                 PathBuf::from(opt(rest, "--socket")?.unwrap_or(faceauth_daemon::config::SOCKET));
             let user = user_arg(rest)?;

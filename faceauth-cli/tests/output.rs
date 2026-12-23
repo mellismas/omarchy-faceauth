@@ -61,7 +61,7 @@ impl Drop for Scratch {
     }
 }
 
-fn faceauth(args: &[&str]) -> Run {
+fn faceauth<A: AsRef<OsStr>>(args: &[A]) -> Run {
     let out = Command::new(env!("CARGO_BIN_EXE_faceauth"))
         .args(args)
         .env_remove("RUST_LOG")
@@ -389,18 +389,42 @@ fn an_argument_a_command_does_not_take_is_refused_and_changes_nothing() {
     assert!(!models.exists());
 }
 
+/// An option given twice, or one that belongs to another form of `enroll`,
+/// is refused too: only one of the two names would be used, or neither.
+#[test]
+fn an_option_that_would_not_be_used_is_refused() {
+    let dir = Scratch::new();
+    let socket = dir.0.join("nobody");
+    let own = ["--user", "mike", "--socket", socket.to_str().unwrap()];
+    let form = |option| format!("{} does not go with this form of enroll", option);
+    for (args, error) in [
+        (
+            &["templates", "delete", "--user", "bob"][..],
+            "--user is given twice".to_string(),
+        ),
+        (&["enroll", "--count", "3"], form("--count")),
+        (&["enroll", "--guided", "--seconds", "3"], form("--seconds")),
+        (&["enroll", "--poses", "up"], form("--poses")),
+        (&["enroll", "--look", "--poses", "up"], form("--poses")),
+        (
+            &["enroll", "--look", "--start", "distance"],
+            form("--start"),
+        ),
+        (&["enroll", "--terminal", "--count", "3"], form("--count")),
+        (&["enroll", "--terminal", "--look"], form("--look")),
+    ] {
+        faceauth(&[args, &own].concat()).is(1, "", &format!("Error: {}\n", error));
+    }
+}
+
 /// Bytes that are no text are a refusal like any other, not a crash.
 #[test]
 fn an_argument_that_is_not_text_is_refused() {
-    let out = Command::new(env!("CARGO_BIN_EXE_faceauth"))
-        .args(["doctor".as_ref(), OsStr::from_bytes(b"\xff")])
-        .output()
-        .unwrap();
-    assert_eq!(
-        String::from_utf8(out.stderr).unwrap(),
-        "Error: the argument \"\\xFF\" is not text\n"
+    faceauth(&["doctor".as_ref(), OsStr::from_bytes(b"\xff")]).is(
+        1,
+        "",
+        "Error: the argument \"\\xFF\" is not text\n",
     );
-    assert_eq!(out.status.code(), Some(1));
 }
 
 /// The approval window shows the command that asked, so `--note` is only
