@@ -15,7 +15,8 @@
 //! aside and starts fresh). Without a working TPM the file is `<user>.json`,
 //! plaintext, root 0600, and every surface says so (`doctor`, enrolment). A
 //! plaintext file met by a store that can seal is sealed on first load and
-//! the plaintext unlinked from the live tree; filesystem snapshots taken
+//! the plaintext unlinked from the live tree (a copy that a crash left beside
+//! the sealed file goes once that file opens); filesystem snapshots taken
 //! before that still hold it. Sealing is sticky: a store that finds a sealed
 //! file but cannot seal (a TPM that failed its probe at startup) refuses to
 //! write plaintext rather than downgrade.
