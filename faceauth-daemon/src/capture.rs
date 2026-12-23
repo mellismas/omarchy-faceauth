@@ -390,6 +390,35 @@ mod tests {
         assert!(w.x1 > w.x0 && w.y1 > w.y0 && w.x1 <= 640 && w.y1 <= 480);
     }
 
+    /// The window's exact corners under every orientation, and where a box
+    /// that runs off the frame is cut.
+    #[test]
+    fn the_metering_window_is_exact_under_every_orientation() {
+        let at = |bbox: [f32; 4], orientation: [bool; 3]| {
+            let w = metering_window(bbox, 640, 480, orientation);
+            (w.x0, w.y0, w.x1, w.y1)
+        };
+        let inside = [10.0, 20.0, 30.0, 40.0];
+        for (orientation, corners) in [
+            ([false, false, false], (10, 20, 40, 60)),
+            ([false, true, false], (599, 20, 629, 60)),
+            ([false, false, true], (10, 419, 40, 459)),
+            ([false, true, true], (599, 419, 629, 459)),
+            ([true, false, false], (20, 10, 60, 40)),
+            ([true, true, false], (20, 439, 60, 469)),
+            ([true, false, true], (579, 10, 619, 40)),
+            ([true, true, true], (579, 439, 619, 469)),
+        ] {
+            assert_eq!(at(inside, orientation), corners, "{:?}", orientation);
+        }
+        let past_the_end = [600.0, 470.0, 200.0, 200.0];
+        assert_eq!(at(past_the_end, [false; 3]), (600, 470, 640, 480));
+        assert_eq!(at(past_the_end, [false, true, true]), (0, 0, 39, 9));
+        let before_the_start = [-50.0, -50.0, 30.0, 30.0];
+        assert_eq!(at(before_the_start, [false; 3]), (0, 0, 1, 1));
+        assert_eq!(at(before_the_start, [true; 3]), (639, 479, 640, 480));
+    }
+
     /// The IPU3 identity is the sensor's ACPI path from sysfs, so a shift
     /// in I2C adapter numbering (and so in the entity name) does not
     /// unbind every template; without a firmware node the entity name

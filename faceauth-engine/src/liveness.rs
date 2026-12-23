@@ -608,6 +608,24 @@ mod tests {
         assert_eq!(p2.verdict(), Verdict::DenySurround, "{:?}", p2);
     }
 
+    /// The flash is the lit pixel less the unlit one, never below zero,
+    /// read on every second pixel of the face and of the ring above the chin.
+    #[test]
+    fn the_flash_is_lit_less_unlit_and_never_negative() {
+        let lit = box_frame(200, 200, |_, _| 60);
+        // Every other sampled row is brighter without the flash.
+        let unlit = box_frame(200, 200, |_, y| if y % 4 == 0 { 90 } else { 10 });
+        let r = FlashResponse::measure(&lit, &unlit, &face(60.0, 60.0, 80.0, 80.0), 267, 16);
+        // Rows 72 to 128 by two: 14 of the 29 flash, by 50.
+        assert_eq!(r.face_flash, (14.0 * 50.0) / 29.0);
+        // A box in the corner: the ring is cut at the frame's edge, and
+        // four of its seven columns (48 to 60 by two) flash.
+        let unlit = box_frame(200, 200, |x, _| if (40..54).contains(&x) { 90 } else { 10 });
+        let r = FlashResponse::measure(&lit, &unlit, &face(0.0, 0.0, 40.0, 40.0), 267, 16);
+        assert_eq!(r.face_flash, 50.0);
+        assert_eq!(r.ring_flash, (4.0 * 50.0) / 7.0);
+    }
+
     #[test]
     fn no_flash_is_no_signal_not_an_attack() {
         let (lit, _) = head_only(200, 80);
