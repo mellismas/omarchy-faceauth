@@ -136,7 +136,7 @@ pub fn classify_creds_failure(code: Option<i32>, stderr: &str) -> UnsealFailure 
         _ => {}
     }
     let s = stderr.to_ascii_lowercase();
-    const PASSING: [&str; 16] = [
+    const PASSING: [&str; 17] = [
         "timed out",
         "timer expired",
         "connect",
@@ -154,6 +154,8 @@ pub fn classify_creds_failure(code: Option<i32>, stderr: &str) -> UnsealFailure 
         "no locks available",
         "lockout mode",
         "lock-out mode",
+        // The TPM's own. Alone, a broken pipe is a file that was cut short.
+        "using tpm2: broken pipe",
     ];
     if PASSING.iter().any(|m| s.contains(m)) {
         UnsealFailure::Transient
@@ -301,6 +303,7 @@ mod tests {
         for passing in [
             "Failed to unseal secret using TPM2: Timer expired",
             "Failed to unseal secret using TPM2: No locks available",
+            "Failed to unseal secret using TPM2: Broken pipe",
             "The TPM is in dictionary lockout mode, cannot operate.",
             "TPM is in dictionary attack lock-out mode.",
         ] {
@@ -538,7 +541,11 @@ mod tests {
             "Failed to read encrypted credential data: Broken pipe",
         );
         let e = store.load("alice").unwrap_err().to_string();
-        assert!(e.ends_with("; re-enrol"), "{}", e);
+        assert!(
+            e.ends_with("; try again, and re-enrol if it still fails"),
+            "{}",
+            e
+        );
         assert!(
             store.open_for_enrolment("alice").unwrap().is_none(),
             "the tool's verdict starts a fresh set"

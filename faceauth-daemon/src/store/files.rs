@@ -89,7 +89,8 @@ pub struct Store {
 /// The error for a sealed set that did not open, with what to do about it.
 fn not_opened(e: anyhow::Error, sealed: &Path) -> anyhow::Error {
     let why = if is_definitive(&e) {
-        "this machine cannot open it; re-enrol"
+        // Not every TPM error is known here, so enrolling comes second.
+        "this machine cannot open it; try again, and re-enrol if it still fails"
     } else {
         // Enrolling would fail too, and keeps the set.
         "the TPM cannot open it right now; try again later"
