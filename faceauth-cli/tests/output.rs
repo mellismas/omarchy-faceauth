@@ -650,7 +650,10 @@ fn a_sweep_or_a_pose_readout_the_service_refuses_fails() {
     for command in ["sweep", "pose"] {
         for (reply, why) in [
             (json!({ "result": "error", "message": "busy" }), "busy"),
-            (json!({ "result": "not_enrolled" }), "NotEnrolled"),
+            (
+                json!({ "result": "not_enrolled" }),
+                "{\"result\":\"not_enrolled\"}",
+            ),
         ] {
             let (_, run) = asked(&[command], reply);
             assert_eq!(run.stderr, format!("Error: sweep failed: {}\n", why));
