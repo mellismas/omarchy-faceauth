@@ -375,8 +375,8 @@ mod tests {
     }
 
     /// The plaintext set goes only after the sealed one has been opened and
-    /// compared with it. Until then every load still answers, and tries again.
-    /// A sealed set is only replaced by one that opens, too.
+    /// compared with it. Until then every load still answers, and the next
+    /// daemon tries again. A sealed set is only replaced by one that opens, too.
     #[test]
     fn a_plaintext_set_stays_until_its_sealed_copy_opens() {
         let (dir, mut store, plain) = alice_in_the_clear("reseal-bad");
@@ -389,6 +389,7 @@ mod tests {
                 "[ \"$1\" = encrypt ] && exec tee \"$0.blob\"\ncat >/dev/null\n{}",
                 open
             );
+            store = Store::open_with(&dir, Sealing::Tpm).unwrap();
             store.creds_bin = script(&dir, "creds.sh", &body);
             assert_eq!(store.load("alice").unwrap().unwrap().templates.len(), 1);
             assert_eq!(store.is_sealed("alice"), sealed, "{}", open);
@@ -401,6 +402,36 @@ mod tests {
         store.creds_bin = script(&dir, "creds-garbled.sh", garbled);
         assert!(store.save(&set).is_err());
         assert_eq!(std::fs::read(&sealed).unwrap(), good, "the good set went");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A TPM that answers the probe can still fail, or hang, on a set. That
+    /// holds up one load, which may be a login, not every one after it. An
+    /// enrolment's save is not held back.
+    #[test]
+    fn a_set_the_tpm_cannot_seal_is_not_tried_at_every_load() {
+        let (dir, mut store, plain) = alice_in_the_clear("reseal-fails");
+        store.creds_bin = script(&dir, "creds.sh", "echo x >>\"$0.tries\"\nexit 1");
+        let tries = || std::fs::read_to_string(dir.join("creds.sh.tries")).unwrap();
+        for _ in 0..5 {
+            assert_eq!(store.load("alice").unwrap().unwrap().templates.len(), 1);
+        }
+        assert_eq!(tries().lines().count(), 1, "tried again at once");
+        assert!(plain.exists());
+
+        let mut set = store.load("alice").unwrap().unwrap();
+        assert!(store.save(&set).is_err());
+        assert_eq!(tries().lines().count(), 2, "a save always tries");
+        store.creds_bin = script(&dir, "creds-echo.sh", "cat");
+        store.save(&set).unwrap();
+        assert!(store.is_sealed("alice") && !plain.exists());
+
+        // Whatever was wrong with alice's set, bob's does not wait for it.
+        set.user = "bob".into();
+        let bob = store.path_for("bob").unwrap();
+        std::fs::write(&bob, serde_json::to_string(&set).unwrap()).unwrap();
+        assert!(store.load("bob").unwrap().is_some());
+        assert!(store.is_sealed("bob") && !bob.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
