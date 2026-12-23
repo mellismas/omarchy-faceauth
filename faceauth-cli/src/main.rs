@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use args::{command_line, finish, only_args, opt, seconds_arg, user_arg};
 use cam::{cam_graph, cam_probe};
 use doctor::doctor;
-use enroll::{at_rest_note, enroll_guided, poses_arg};
+use enroll::{at_rest_note, enroll_guided};
 use models::models_fetch;
 use presence::{
     away_flag, away_keys, away_summary, lock_time_edit, obscured_keys, presence_edit,
@@ -69,7 +69,7 @@ fn main() -> Result<()> {
             let (socket, user) = enroll_args(rest)?;
             let label = opt(rest, "--label").unwrap_or("enrol");
             if rest.contains(&"--terminal") {
-                return enroll_guided(&socket, &user, label, &poses_arg(rest)?);
+                return enroll_guided(&socket, &user, label, rest);
             }
             if !rest.contains(&"--look") {
                 // The walk-through, and the default: the daemon opens the
