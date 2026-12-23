@@ -325,16 +325,7 @@ impl VideoDevice {
 
     fn query_buffer(&self, index: u32) -> Result<(u64, usize)> {
         let mut plane = v4l2_plane::default();
-        let mut b = v4l2_buffer {
-            index,
-            type_: self.buf_type,
-            memory: V4L2_MEMORY_MMAP,
-            ..Default::default()
-        };
-        if self.multiplanar() {
-            b.m = &mut plane as *mut v4l2_plane as u64;
-            b.length = 1;
-        }
+        let mut b = self.descriptor(index, &mut plane);
         // SAFETY: the `sys` rule; for a multiplanar node `m` points at
         // `plane`, which outlives the call and is the one plane `length`
         // announces.
@@ -346,14 +337,12 @@ impl VideoDevice {
         }
     }
 
+    fn descriptor(&self, index: u32, plane: &mut v4l2_plane) -> v4l2_buffer {
+        buffer_descriptor(self.buf_type, self.memory, self.multiplanar(), index, plane)
+    }
+
     fn queue(&self, index: u32) -> Result<()> {
         let mut plane = v4l2_plane::default();
-        let mut b = v4l2_buffer {
-            index,
-            type_: self.buf_type,
-            memory: self.memory,
-            ..Default::default()
-        };
         if self.lent.is_some() {
             let frame = self
                 .buffers
@@ -361,12 +350,11 @@ impl VideoDevice {
                 .ok_or_else(|| anyhow!("no buffer {index}"))?;
             plane.m = frame.ptr.as_ptr() as u64;
             plane.length = u32::try_from(frame.len).context("frame size")?;
+        }
+        let mut b = self.descriptor(index, &mut plane);
+        if self.lent.is_some() && !self.multiplanar() {
             b.m = plane.m;
             b.length = plane.length;
-        }
-        if self.multiplanar() {
-            b.m = &mut plane as *mut v4l2_plane as u64;
-            b.length = 1;
         }
         // SAFETY: as in `query_buffer`. Reserved memory queued here stays
         // mapped until the camera is closed (`lent`).
@@ -420,15 +408,7 @@ impl VideoDevice {
                 return Ok(None);
             }
             let mut plane = v4l2_plane::default();
-            let mut b = v4l2_buffer {
-                type_: self.buf_type,
-                memory: self.memory,
-                ..Default::default()
-            };
-            if self.multiplanar() {
-                b.m = &mut plane as *mut v4l2_plane as u64;
-                b.length = 1;
-            }
+            let mut b = self.descriptor(0, &mut plane);
             // SAFETY: as in `query_buffer`.
             unsafe { vidioc_dqbuf(self.file.as_raw_fd(), &mut b) }.context("DQBUF")?;
             let buf = self
@@ -465,6 +445,29 @@ impl VideoDevice {
             }));
         }
     }
+}
+
+/// The descriptor `QUERYBUF`, `QBUF` and `DQBUF` take. For a multiplanar node
+/// `m` holds the address of `plane`, so the caller keeps `plane` in place until
+/// its ioctl has returned.
+fn buffer_descriptor(
+    buf_type: u32,
+    memory: u32,
+    multiplanar: bool,
+    index: u32,
+    plane: &mut v4l2_plane,
+) -> v4l2_buffer {
+    let mut b = v4l2_buffer {
+        index,
+        type_: buf_type,
+        memory,
+        ..Default::default()
+    };
+    if multiplanar {
+        b.m = plane as *mut v4l2_plane as u64;
+        b.length = 1;
+    }
+    b
 }
 
 /// Is a dequeued buffer a frame worth reading? Not when the driver flagged
@@ -695,6 +698,32 @@ mod tests {
         // SAFETY: F_GETFL on a descriptor `c` holds open; no pointer argument.
         let flags = unsafe { libc::fcntl(c.file.as_raw_fd(), libc::F_GETFL) };
         assert_eq!(flags & libc::O_ACCMODE, libc::O_RDWR);
+    }
+
+    /// Every field of the descriptor, by value: single-plane (type 1) and
+    /// multi-plane (type 9), where `m` is the address of the caller's plane.
+    #[test]
+    fn buffer_descriptor_sets_only_the_fields_the_driver_reads() {
+        for (buf_type, memory, multiplanar, index) in [
+            (1, V4L2_MEMORY_MMAP, false, 3),
+            (9, V4L2_MEMORY_MMAP, true, 3),
+            (9, V4L2_MEMORY_USERPTR, true, 0),
+        ] {
+            let mut plane = v4l2_plane::default();
+            let address = std::ptr::from_ref(&plane) as u64;
+            let (m, length) = if multiplanar { (address, 1) } else { (0, 0) };
+            let b = buffer_descriptor(buf_type, memory, multiplanar, index, &mut plane);
+            assert_eq!(
+                (b.index, b.type_, b.memory, b.m, b.length),
+                (index, buf_type, memory, m, length)
+            );
+            assert_eq!(
+                (b.bytesused, b.flags, b.field, b._pad, b.sequence),
+                (0, 0, 0, 0, 0)
+            );
+            assert_eq!((b.timestamp, b.timecode), ([0; 2], [0; 16]));
+            assert_eq!((b.reserved2, b.request_fd), (0, 0));
+        }
     }
 
     #[test]
