@@ -40,8 +40,14 @@ fn remove_leftover(plain: &Path) {
     }
 }
 
-/// A TPM that could not seal is asked again at most this often by loads.
+/// A TPM that could not seal is asked again at most this often by loads, and
+/// a set it failed on is tried again at most this often.
 const ASK_GAP: Duration = Duration::from_secs(600);
+
+fn within_gap(last: &Mutex<Option<Instant>>) -> bool {
+    let last = last.lock().map_or(None, |t| *t);
+    last.is_some_and(|t| t.elapsed() < ASK_GAP)
+}
 
 /// How long an enrolment waits for the TPM's answer. A broken TPM can take a
 /// minute, and whoever asked to enrol gives up long before that.
@@ -55,6 +61,8 @@ pub struct Store {
     sealing: Arc<Mutex<Sealing>>,
     /// When the TPM was last asked.
     asked: Mutex<Option<Instant>>,
+    /// When a load last failed to seal a set it found in the clear.
+    seal_failed: Mutex<Option<Instant>>,
     /// How to re-probe sealing (tests inject one that stays plain).
     probe: fn() -> Sealing,
     /// The credential tool. Tests point it at /bin/false: an unseal from a
@@ -95,6 +103,7 @@ impl Store {
             dir,
             sealing: Arc::new(Mutex::new(sealing)),
             asked: Mutex::new(None),
+            seal_failed: Mutex::new(None),
             probe,
             creds_bin: PathBuf::from(SYSTEMD_CREDS),
             cache: Mutex::new(HashMap::new()),
@@ -253,10 +262,15 @@ impl Store {
     }
 
     /// `t` was found in the clear in `plain`: seal it if this machine can,
-    /// otherwise ask the TPM again, for the next load to act on.
+    /// otherwise ask the TPM again, for the next load to act on. The caller
+    /// waits for the sealing and may be logging in, so a TPM that says yes and
+    /// then fails or hangs is left alone for `ASK_GAP`.
     fn seal_plaintext(&self, t: &UserTemplates, plain: &Path) {
         if self.sealing() != Sealing::Tpm {
             return self.ask_in_background();
+        }
+        if within_gap(&self.seal_failed) {
+            return;
         }
         match self.save(t) {
             Ok(p) => log::info!(
@@ -264,7 +278,12 @@ impl Store {
                 plain.display(),
                 p.display()
             ),
-            Err(e) => log::warn!("{}: could not seal: {:#}", plain.display(), e),
+            Err(e) => {
+                log::warn!("{}: could not seal: {:#}", plain.display(), e);
+                if let Ok(mut failed) = self.seal_failed.lock() {
+                    *failed = Some(Instant::now());
+                }
+            }
         }
     }
 
@@ -298,8 +317,7 @@ impl Store {
     /// load acts on a yes. Not within `ASK_GAP` of the last question, an
     /// enrolment's included, so a TPM in lockout is left alone.
     fn ask_in_background(&self) {
-        let asked = self.asked.lock().map_or(None, |a| *a);
-        if asked.is_some_and(|t| t.elapsed() < ASK_GAP) {
+        if within_gap(&self.asked) {
             return;
         }
         if let Err(e) = self.ask() {
