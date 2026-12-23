@@ -34,6 +34,13 @@ fn fingerprint(p: &Path) -> Result<Fingerprint> {
 /// asked, or could not seal.
 const ASK_GAP: Duration = Duration::from_secs(600);
 
+/// The TPM just worked: sets still in the clear need not wait any longer.
+fn it_seals(asked: &Mutex<Option<Instant>>, sealing: &Mutex<Sealing>) {
+    if let (Ok(mut a), Ok(mut s)) = (asked.lock(), sealing.lock()) {
+        (*a, *s) = (None, Sealing::Tpm);
+    }
+}
+
 pub struct Store {
     dir: PathBuf,
     /// Decided at open. A store that could not seal then asks again before
@@ -243,14 +250,12 @@ impl Store {
     /// otherwise ask the TPM again for the next load. At most one failure per
     /// `ASK_GAP`, so a TPM in lockout is left alone.
     fn seal_plaintext(&self, t: &UserTemplates, plain: &Path) {
-        let Ok(mut asked) = self.asked.lock() else {
-            return;
-        };
-        if asked.is_some_and(|t| t.elapsed() < ASK_GAP) {
-            return;
+        // Not held any longer than this: a save that seals takes it again.
+        match self.asked.lock() {
+            Ok(mut a) if a.is_none_or(|t| t.elapsed() >= ASK_GAP) => *a = Some(Instant::now()),
+            _ => return,
         }
         if self.sealing() != Sealing::Tpm {
-            *asked = Some(Instant::now());
             return self.ask_in_background();
         }
         match self.save(t) {
@@ -264,7 +269,6 @@ impl Store {
                 // cannot seal, so the next save still tries, and is refused
                 // rather than written in the clear.
                 log::warn!("{}: could not seal: {:#}", plain.display(), e);
-                *asked = Some(Instant::now());
             }
         }
     }
@@ -366,6 +370,9 @@ impl Store {
                 }
             }
         }
+        if sealing == Sealing::Tpm {
+            it_seals(&self.asked, &self.sealing);
+        }
         Ok(target)
     }
 
@@ -452,10 +459,7 @@ impl Store {
         let ask = move || match probe() {
             Sealing::Tpm => {
                 log::info!("sealing available again");
-                // The same order as `seal_plaintext`, which holds `asked`.
-                if let (Ok(mut a), Ok(mut s)) = (asked.lock(), sealing.lock()) {
-                    (*a, *s) = (None, Sealing::Tpm);
-                }
+                it_seals(&asked, &sealing);
             }
             Sealing::Plain(why) => log::info!("templates stay in the clear for now: {}", why),
         };
@@ -474,9 +478,7 @@ impl Store {
         let now = (self.probe)();
         if now == Sealing::Tpm {
             log::info!("sealing available again (was: {})", was);
-            if let Ok(mut s) = self.sealing.lock() {
-                *s = Sealing::Tpm;
-            }
+            it_seals(&self.asked, &self.sealing);
         }
         now
     }

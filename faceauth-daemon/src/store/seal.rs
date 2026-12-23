@@ -434,6 +434,22 @@ mod tests {
         set
     }
 
+    /// That store holding alice's set in the clear, and the file it is in.
+    fn alice_in_the_clear(name: &str) -> (PathBuf, Store, PathBuf) {
+        let dir = temp(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = recovered(&dir);
+        let plain = store.save(&alice_set()).unwrap();
+        (dir, store, plain)
+    }
+
+    /// Load alice's set: is it still in the clear afterwards?
+    fn still_clear(store: &Store, plain: &Path) -> bool {
+        assert!(store.load("alice").unwrap().is_some());
+        assert_ne!(store.is_sealed("alice"), plain.exists());
+        plain.exists()
+    }
+
     /// A daemon that started while the TPM was failing is not stuck with that
     /// answer: enrolment asks again, so a sealed set can be added to and a new
     /// one is sealed, without a restart.
@@ -506,11 +522,7 @@ mod tests {
     /// compared with it.
     #[test]
     fn a_plaintext_set_stays_when_its_sealed_copy_does_not_open() {
-        let dir = temp("reseal-bad");
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut store = Store::open_with(&dir, Sealing::Plain("test".into())).unwrap();
-        let set = alice_set();
-        let plain = store.save(&set).unwrap();
+        let (dir, mut store, plain) = alice_in_the_clear("reseal-bad");
         for open in [
             "echo 'No locks available' >&2; exit 1",
             "echo something else",
@@ -527,29 +539,34 @@ mod tests {
     }
 
     /// Failing to move one set out of the clear says nothing about the next
-    /// save: it still seals. Loads leave the tool alone for a while.
+    /// save: it still seals. Loads leave the tool alone for a while, or until
+    /// something is sealed.
     #[test]
     fn a_set_that_could_not_be_moved_does_not_stop_the_next_one_being_sealed() {
-        let dir = temp("reseal-once");
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut store = Store::open_with(&dir, Sealing::Plain("test".into())).unwrap();
-        let mut set = alice_set();
-        let plain = store.save(&set).unwrap();
+        let (dir, mut store, plain) = alice_in_the_clear("reseal-once");
         *store.sealing.lock().unwrap() = Sealing::Tpm;
         store.creds_bin = script(&dir, "creds-busy.sh", "cat >/dev/null; exit 1");
-        assert!(store.load("alice").unwrap().is_some());
-        assert!(plain.exists() && !store.is_sealed("alice"));
+        assert!(still_clear(&store, &plain));
 
         store.creds_bin = script(&dir, "creds-echo.sh", "cat");
-        assert!(store.load("alice").unwrap().is_some());
-        assert!(!store.is_sealed("alice"), "asked again at once");
+        assert!(still_clear(&store, &plain), "asked again at once");
+        let mut set = alice_set();
         set.user = "bob".into();
         let bob = store.save(&set).unwrap();
         assert_eq!(bob, store.sealed_path_for("bob").unwrap());
-        set.user = "alice".into();
-        let alice = store.save(&set).unwrap();
-        assert_eq!(alice, store.sealed_path_for("alice").unwrap());
-        assert!(!plain.exists());
+        assert!(!still_clear(&store, &plain), "still waiting");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An enrolment that finds the TPM working ends the wait for every set
+    /// still in the clear.
+    #[test]
+    fn a_plaintext_set_does_not_wait_once_an_enrolment_finds_the_tpm_working() {
+        let (dir, store, plain) = alice_in_the_clear("reseal-wait");
+        *store.asked.lock().unwrap() = Some(std::time::Instant::now());
+        assert!(still_clear(&store, &plain), "asked again too soon");
+        assert!(store.open_for_enrolment("bob").unwrap().is_none());
+        assert!(!still_clear(&store, &plain), "still waiting");
         let _ = std::fs::remove_dir_all(dir);
     }
 
