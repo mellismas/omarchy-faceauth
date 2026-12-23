@@ -293,6 +293,42 @@ fn a_lock_time_that_cannot_be_saved_is_an_error_and_changes_nothing() {
     }
 }
 
+/// An option typed with nothing after it is refused before the command does
+/// anything, not replaced by its default. Each command here has a scratch
+/// config or socket, so none can reach the live ones.
+#[test]
+fn an_option_without_its_value_is_refused_and_changes_nothing() {
+    let dir = Scratch::new();
+    let path = dir.config(OFF);
+    for (command, ..) in TIMES {
+        for (times, bare) in [
+            (&["--default", "30", "--secure"][..], "--secure"),
+            (&["--default", "--secure", "30"], "--default"),
+        ] {
+            let error = format!("Error: {} needs a value\n", bare);
+            save_times(command, &path, times).is(1, "", &error);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), OFF);
+        }
+    }
+    let socket = dir.0.join("nobody");
+    let socket = socket.to_str().unwrap();
+    for (command, bare) in [
+        (&["enroll", "--look", "--label"][..], "--label"),
+        (&["enroll", "--look", "--seconds"], "--seconds"),
+        (&["enroll", "--look", "--count"], "--count"),
+        (&["enroll", "--start"], "--start"),
+        (&["enroll", "--terminal", "--poses"], "--poses"),
+        (&["consent-answer", "--passwordless"], "--passwordless"),
+    ] {
+        let args = [
+            &command[..1],
+            &["--socket", socket, "--user", "mike"],
+            &command[1..],
+        ];
+        faceauth(&args.concat()).is(1, "", &format!("Error: {} needs a value\n", bare));
+    }
+}
+
 /// `presence on|off` restarts the service once it has written the config,
 /// so only the failures before that are run here.
 #[test]
