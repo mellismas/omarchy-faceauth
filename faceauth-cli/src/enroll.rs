@@ -33,6 +33,15 @@ fn poses_arg(rest: &[&str]) -> Result<Vec<String>> {
     Ok(named.into_iter().map(String::from).collect())
 }
 
+/// The looks an enrolment will ask for, in words.
+fn looks(only: &[String]) -> String {
+    if only.is_empty() {
+        "five looks".into()
+    } else {
+        format!("these looks: {}", only.join(", "))
+    }
+}
+
 /// Whether the person wants another try at `pose`. With the input ended
 /// there is nobody to ask, which is an error.
 fn try_again(pose: &str) -> Result<bool> {
@@ -61,7 +70,7 @@ pub(super) fn enroll_guided(
     rest: &[&str],
 ) -> Result<()> {
     let only = poses_arg(rest)?;
-    println!("Enrolling {} in {}. Each takes about five seconds; the camera reads only frames in the look it asked for.", user, if only.is_empty() { "five looks".to_string() } else { format!("these looks: {}", only.join(", ")) });
+    println!("Enrolling {} in {}. Each takes about five seconds; the camera reads only frames in the look it asked for.", user, looks(&only));
     let mut total = 0usize;
     for (pose, hint) in POSES.iter().zip(POSE_HINTS.iter()) {
         if !only.is_empty() && !only.iter().any(|o| o == pose) {
