@@ -4,7 +4,7 @@
 //! the service: no config it writes has the walk-away lock on.
 
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -32,13 +32,18 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Scratch {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "faceauth-cli-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        Scratch(dir)
+        loop {
+            let dir = std::env::temp_dir().join(format!(
+                "faceauth-cli-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            // A directory that is already there belongs to someone else.
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Scratch(dir),
+                Err(e) => assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{dir:?}: {e}"),
+            }
+        }
     }
 
     fn config(&self, text: &str) -> PathBuf {
