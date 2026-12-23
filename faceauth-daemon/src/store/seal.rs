@@ -487,6 +487,7 @@ mod tests {
         store.creds_bin = fake_creds(&dir, "creds-timeout.sh", 124, "");
         let e = store.open_for_enrolment("alice").unwrap_err();
         assert!(!is_definitive(&e), "{:#}", e);
+        assert!(e.to_string().ends_with("; try again later"), "{}", e);
         assert!(sealed.exists(), "a timeout keeps the blob");
 
         store.creds_bin = fake_creds(
@@ -504,6 +505,8 @@ mod tests {
             1,
             "Failed to decrypt credential: Bad message",
         );
+        let e = store.load("alice").unwrap_err().to_string();
+        assert!(e.ends_with("; re-enrol"), "{}", e);
         assert!(
             store.open_for_enrolment("alice").unwrap().is_none(),
             "the tool's verdict starts a fresh set"

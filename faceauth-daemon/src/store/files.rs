@@ -86,6 +86,17 @@ pub struct Store {
     uid_of: fn(&str) -> Option<u32>,
 }
 
+/// The error for a sealed set that did not open, with what to do about it.
+fn not_opened(e: anyhow::Error, sealed: &Path) -> anyhow::Error {
+    let why = if is_definitive(&e) {
+        "this machine cannot open it; re-enrol"
+    } else {
+        // Enrolling would fail too, and keeps the set.
+        "the TPM could not be reached; try again later"
+    };
+    e.context(format!("unseal {}: {}", sealed.display(), why))
+}
+
 impl Store {
     /// Open the store, detecting whether this machine can seal.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
@@ -259,7 +270,7 @@ impl Store {
             let blob =
                 std::fs::read(&sealed).with_context(|| format!("read {}", sealed.display()))?;
             let json = unseal(&self.creds_bin, &cred_name(user), &blob)
-                .with_context(|| format!("unseal {}", sealed.display()))?;
+                .map_err(|e| not_opened(e, &sealed))?;
             let t = self.parse(&json, &sealed, user)?;
             if let Some(t) = &t {
                 if let Ok(mut c) = self.cache.lock() {
