@@ -449,16 +449,11 @@ mod tests {
         let sealed = store.sealed_path_for("alice").unwrap();
         std::fs::write(&sealed, b"a good sealed blob").unwrap();
         let set = UserTemplates::new("alice", 1000, "glintr100");
-        let (json, tried) = (dir.join("set"), dir.join("tried"));
-        std::fs::write(&json, serde_json::to_string(&set).unwrap()).unwrap();
+        std::fs::write(dir.join("set"), serde_json::to_string(&set).unwrap()).unwrap();
         store.creds_bin = script(
             &dir,
             "creds-again.sh",
-            &format!(
-                "[ -e {1} ] && exec cat {0}\n: > {1}\necho 'No locks available' >&2\nexit 1",
-                json.display(),
-                tried.display()
-            ),
+            "cd \"${0%/*}\" || exit 1\n[ -e tried ] && exec cat set\n: > tried\necho 'No locks available' >&2\nexit 1",
         );
         let opened = store.open_for_enrolment("alice").unwrap();
         assert_eq!(opened.expect("the set opens").user, "alice");
