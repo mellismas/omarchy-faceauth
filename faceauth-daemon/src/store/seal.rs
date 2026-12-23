@@ -378,6 +378,7 @@ mod tests {
 
     /// The plaintext set goes only after the sealed one has been opened and
     /// compared with it. Until then every load still answers, and tries again.
+    /// A sealed set is only replaced by one that opens, too.
     #[test]
     fn a_plaintext_set_stays_until_its_sealed_copy_opens() {
         let (dir, mut store, plain) = alice_in_the_clear("reseal-bad");
@@ -395,6 +396,13 @@ mod tests {
             assert_eq!(store.is_sealed("alice"), sealed, "{}", open);
             assert_ne!(plain.exists(), sealed, "the only good copy: {}", open);
         }
+        let set = store.load("alice").unwrap().unwrap();
+        let sealed = store.sealed_path_for("alice").unwrap();
+        let good = std::fs::read(&sealed).unwrap();
+        let garbled = "[ \"$1\" = encrypt ] && exec tr a-z b-za\ncat >/dev/null\nexit 1";
+        store.creds_bin = script(&dir, "creds-garbled.sh", garbled);
+        assert!(store.save(&set).is_err());
+        assert_eq!(std::fs::read(&sealed).unwrap(), good, "the good set went");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -411,6 +419,20 @@ mod tests {
         store.creds_bin = script(&dir, "creds-echo.sh", "cat");
         assert!(store.load("alice").unwrap().is_some());
         assert!(!plain.exists(), "a copy in the clear stays for good");
+
+        // Beside a sealed set that never opens, the one in the clear is good.
+        let sealed = store.sealed_path_for("alice").unwrap();
+        std::fs::rename(&sealed, &plain).unwrap();
+        std::fs::write(&sealed, "damaged").unwrap();
+        let mut store = Store::open_with_probe(&dir, Sealing::Tpm, || Sealing::Tpm).unwrap();
+        let picky = "s=$(cat)\n[ \"$s\" = damaged ] && exit 1\nprintf %s \"$s\"";
+        store.creds_bin = script(&dir, "creds-picky.sh", picky);
+        let opened = store.open_for_enrolment("alice").unwrap();
+        assert_eq!(
+            opened.map(|t| t.templates.len()),
+            Some(1),
+            "starts from nothing"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
