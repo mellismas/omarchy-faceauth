@@ -610,7 +610,15 @@ mod tests {
         let mut bad_byte = serde_json::to_vec(&set).unwrap();
         let at = bad_byte.windows(9).position(|w| w == b"glintr100");
         bad_byte[at.unwrap()] = 0xff;
-        for damaged in [&b"{"[..], br#"{"version":1,"user":"alice"}"#, &bad_byte] {
+        // The same in a field this build ignores.
+        let mut ignored = serde_json::to_vec(&set).unwrap();
+        ignored.splice(1..1, *b"\"old\":\"\xff\",");
+        for damaged in [
+            &b"{"[..],
+            br#"{"version":1,"user":"alice"}"#,
+            &bad_byte,
+            &ignored,
+        ] {
             std::fs::write(&plain, damaged).unwrap();
             assert!(store.load("alice").is_err());
             assert!(store.open_for_enrolment("alice").unwrap().is_none());
@@ -618,6 +626,13 @@ mod tests {
         }
         store.save(&set).unwrap();
         assert!(store.open_for_enrolment("alice").unwrap().is_some());
+
+        // A good set that is not this account's, or not this format, stays.
+        std::fs::copy(&plain, store.path_for("bob").unwrap()).unwrap();
+        assert!(store.open_for_enrolment("bob").is_err(), "alice's set");
+        set.version += 1;
+        std::fs::write(&plain, serde_json::to_vec(&set).unwrap()).unwrap();
+        assert!(store.open_for_enrolment("alice").is_err(), "a later format");
 
         // The same when the sealed set beside it does not open either.
         let mut store = Store::open_with_probe(&dir, Sealing::Tpm, || Sealing::Tpm).unwrap();

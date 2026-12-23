@@ -30,6 +30,13 @@ fn fingerprint(p: &Path) -> Result<Fingerprint> {
     })
 }
 
+/// Did reading a set fail on its content, rather than on the disk or on
+/// whose set it is?
+fn does_not_parse(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|c| c.is::<serde_json::Error>() || c.is::<std::str::Utf8Error>())
+}
+
 /// The sealed set that replaced `plain` opens, so a copy in the clear, left
 /// by a crash before `save` could remove it, has no use any more.
 fn remove_leftover(plain: &Path) {
@@ -160,12 +167,16 @@ impl Store {
         // record from before the camera and the uid were required is
         // re-enrolled, never read with the checks those fields carry
         // skipped (H5).
-        let t: UserTemplates = serde_json::from_slice(json).with_context(|| {
+        let not_a_set = || {
             format!(
                 "parse {}: not a template set this build reads; re-enrol",
                 p.display()
             )
-        })?;
+        };
+        // Checked whole first: the JSON reader skips bad bytes in a field
+        // it ignores.
+        let text = std::str::from_utf8(json).with_context(not_a_set)?;
+        let t: UserTemplates = serde_json::from_str(text).with_context(not_a_set)?;
         if t.version != FORMAT_VERSION {
             bail!(
                 "{}: template format {} (this build reads {})",
@@ -549,14 +560,16 @@ impl Store {
         }
     }
 
-    /// `load` for an enrolment: a set in the clear that was read but is not
-    /// one this build understands counts as none, since enrolling again is
-    /// the only way past it. The file stays until the new set is saved.
+    /// `load` for an enrolment: a file in the clear that was read but does
+    /// not parse counts as none, since enrolling again is the only way past
+    /// it. The file stays until the new set is saved. A set that parses is
+    /// never replaced here, even one for another account or in another
+    /// format: it is good somewhere.
     fn load_or_start_over(&self, user: &str) -> Result<Option<UserTemplates>> {
         let in_the_clear =
             || !self.is_sealed(user) && self.path_for(user).is_ok_and(|p| p.exists());
         match self.load(user) {
-            Err(e) if in_the_clear() && is_definitive(&e) => {
+            Err(e) if in_the_clear() && does_not_parse(&e) => {
                 log::warn!("enrolment for {} starts from nothing: {:#}", user, e);
                 Ok(None)
             }

@@ -28,7 +28,9 @@
 //! camera swapped in for the enrolled one gets nothing to match against.
 //! Every template names its camera and every set names the account's uid;
 //! a file missing either is from before this was required, does not parse,
-//! and reads as unreadable (re-enrol), never as a match.
+//! and reads as unreadable (re-enrol), never as a match. Enrolling starts
+//! fresh over a plaintext file that does not parse, and the new set replaces
+//! it when it is saved.
 
 mod files;
 mod seal;

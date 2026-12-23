@@ -139,6 +139,12 @@ pub fn run(a: &mut Authenticator, user: &str, start: &Start) -> Outcome {
     outcome
 }
 
+/// Tune Gestures takes no looks, so without a saved face it would save a
+/// set no login can pass.
+fn nothing_to_tune(step: Step, u: &UserTemplates) -> bool {
+    step == Step::Bridge && u.templates.is_empty()
+}
+
 /// The session proper. Every precondition is checked before the claim;
 /// once `session` holds the claim, the window is up and every return
 /// goes through `Session::end`, or `run` ends it with the outcome's
@@ -170,6 +176,14 @@ fn run_inner(
             message: format!(
                 "existing templates are for model {}; delete them first",
                 u.model
+            ),
+        });
+    }
+    if nothing_to_tune(step, &u) {
+        return Ok(Outcome::Error {
+            message: format!(
+                "no face is enrolled for {}; run `faceauth enroll` first",
+                user
             ),
         });
     }
@@ -812,6 +826,14 @@ mod enrolled_tests {
             }
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tune_gestures_needs_a_saved_face() {
+        let none = UserTemplates::new("alice", 1000, "glintr100");
+        assert!(nothing_to_tune(Step::Bridge, &none));
+        assert!(!nothing_to_tune(Step::Bridge, &three_looks()));
+        assert!(!nothing_to_tune(Step::Welcome, &none), "enrolling");
     }
 
     /// A set too small to compare with itself is reported as agreeing.
