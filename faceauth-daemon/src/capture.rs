@@ -4,7 +4,7 @@
 
 use crate::config::Config;
 use anyhow::{anyhow, Context, Result};
-use faceauth_camera::calib::{AutoExposure, Exposure, Metering, Window};
+use faceauth_camera::calib::{metering_window, AutoExposure, Exposure, Metering, Window};
 use faceauth_camera::{Camera, Frame, Illuminator};
 use faceauth_engine::{Face, Grey};
 use std::path::Path;
@@ -234,13 +234,9 @@ impl IrCapture {
         }
         self.frames += 1;
         if self.ae_enabled {
-            let w = self
-                .window
-                .unwrap_or_else(|| Window::centre(self.frame.width, self.frame.height))
-                .clamp(self.frame.width, self.frame.height);
-            if let Some(next) = self.ae.observe(&self.frame.px, self.frame.width, w) {
-                self.cam.set_exposure(next)?;
-                self.ae.exposure = next;
+            let size = (self.frame.width, self.frame.height);
+            let set = |e| self.cam.set_exposure(e);
+            if let Some(next) = self.ae.track(&self.frame.px, size, self.window, set)? {
                 self.exposure = next;
             }
             self.metering = self.ae.metering;
@@ -272,49 +268,6 @@ impl IrCapture {
         }
         self.cam.stop()
     }
-}
-
-/// The raw-frame window under a face box given in oriented coordinates:
-/// the orientation (transpose, flip x, flip y) is undone on the box's two
-/// corners and the result normalised to a non-empty rectangle inside the
-/// raw frame of `raw_w` x `raw_h`.
-fn metering_window(bbox: [f32; 4], raw_w: usize, raw_h: usize, orientation: [bool; 3]) -> Window {
-    let (rw, rh) = (raw_w as f32, raw_h as f32);
-    let [bx, by, bw, bh] = bbox;
-    let (ox0, oy0, ox1, oy1) = (
-        bx.max(0.0),
-        by.max(0.0),
-        (bx + bw).max(0.0),
-        (by + bh).max(0.0),
-    );
-    let [t, fx, fy] = orientation;
-    // Undo the orientation: oriented (ox, oy) came from raw (x, y).
-    let back = |ox: f32, oy: f32| -> (f32, f32) {
-        let (ow, oh) = if t { (rh, rw) } else { (rw, rh) };
-        let (mut x, mut y) = (ox, oy);
-        if fx {
-            x = ow - 1.0 - x;
-        }
-        if fy {
-            y = oh - 1.0 - y;
-        }
-        if t {
-            (y, x)
-        } else {
-            (x, y)
-        }
-    };
-    let (ax, ay) = back(ox0, oy0);
-    let (bx2, by2) = back(ox1, oy1);
-    let (x0, x1) = (ax.min(bx2).max(0.0) as usize, ax.max(bx2).max(0.0) as usize);
-    let (y0, y1) = (ay.min(by2).max(0.0) as usize, ay.max(by2).max(0.0) as usize);
-    Window {
-        x0,
-        y0,
-        x1: x1.max(x0 + 1),
-        y1: y1.max(y0 + 1),
-    }
-    .clamp(raw_w, raw_h)
 }
 
 #[cfg(test)]
@@ -388,6 +341,35 @@ mod tests {
             [false, false, false],
         );
         assert!(w.x1 > w.x0 && w.y1 > w.y0 && w.x1 <= 640 && w.y1 <= 480);
+    }
+
+    /// The window's exact corners under every orientation, and where a box
+    /// that runs off the frame is cut.
+    #[test]
+    fn the_metering_window_is_exact_under_every_orientation() {
+        let at = |bbox: [f32; 4], orientation: [bool; 3]| {
+            let w = metering_window(bbox, 640, 480, orientation);
+            (w.x0, w.y0, w.x1, w.y1)
+        };
+        let inside = [10.0, 20.0, 30.0, 40.0];
+        for (orientation, corners) in [
+            ([false, false, false], (10, 20, 40, 60)),
+            ([false, true, false], (599, 20, 629, 60)),
+            ([false, false, true], (10, 419, 40, 459)),
+            ([false, true, true], (599, 419, 629, 459)),
+            ([true, false, false], (20, 10, 60, 40)),
+            ([true, true, false], (20, 439, 60, 469)),
+            ([true, false, true], (579, 10, 619, 40)),
+            ([true, true, true], (579, 439, 619, 469)),
+        ] {
+            assert_eq!(at(inside, orientation), corners, "{:?}", orientation);
+        }
+        let past_the_end = [600.0, 470.0, 200.0, 200.0];
+        assert_eq!(at(past_the_end, [false; 3]), (600, 470, 640, 480));
+        assert_eq!(at(past_the_end, [false, true, true]), (0, 0, 39, 9));
+        let before_the_start = [-50.0, -50.0, 30.0, 30.0];
+        assert_eq!(at(before_the_start, [false; 3]), (0, 0, 1, 1));
+        assert_eq!(at(before_the_start, [true; 3]), (639, 479, 640, 480));
     }
 
     /// The IPU3 identity is the sensor's ACPI path from sysfs, so a shift
