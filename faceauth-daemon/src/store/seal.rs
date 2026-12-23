@@ -205,6 +205,7 @@ pub(super) fn cred_name(user: &str) -> String {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
 
     /// A store that cannot seal must not turn a sealed file into plaintext.
     #[test]
@@ -493,11 +494,11 @@ mod tests {
         let store = recovered(&dir);
         assert_eq!(count(&store), 1, "the load that asks still answers");
         until("the TPM's answer never came", &|| {
-            store.sealing() == Sealing::Tpm
+            store.asked.lock().unwrap().is_none()
         });
         assert_eq!(count(&store), 1);
         assert!(store.is_sealed("alice") && !plain.exists());
-        assert_eq!(count(&store), 1, "and the sealed set opens");
+        assert_eq!(count(&recovered(&dir)), 1, "and the sealed set opens");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -516,12 +517,39 @@ mod tests {
         ] {
             let body = format!("[ \"$1\" = encrypt ] && exec cat\ncat >/dev/null\n{}", open);
             store.creds_bin = script(&dir, "creds-one-way.sh", &body);
-            *store.sealing.lock().unwrap() = Sealing::Tpm;
+            store.sealing = Arc::new(Mutex::new(Sealing::Tpm));
+            store.asked = Arc::default();
             assert_eq!(store.load("alice").unwrap().unwrap().templates.len(), 1);
             assert!(plain.exists(), "the only good copy went: {}", open);
             assert!(!store.is_sealed("alice"), "{}", open);
-            assert_ne!(store.sealing(), Sealing::Tpm, "the next load tries again");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Failing to move one set out of the clear says nothing about the next
+    /// save: it still seals. Loads leave the tool alone for a while.
+    #[test]
+    fn a_set_that_could_not_be_moved_does_not_stop_the_next_one_being_sealed() {
+        let dir = temp("reseal-once");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::open_with(&dir, Sealing::Plain("test".into())).unwrap();
+        let mut set = alice_set();
+        let plain = store.save(&set).unwrap();
+        *store.sealing.lock().unwrap() = Sealing::Tpm;
+        store.creds_bin = script(&dir, "creds-busy.sh", "cat >/dev/null; exit 1");
+        assert!(store.load("alice").unwrap().is_some());
+        assert!(plain.exists() && !store.is_sealed("alice"));
+
+        store.creds_bin = script(&dir, "creds-echo.sh", "cat");
+        assert!(store.load("alice").unwrap().is_some());
+        assert!(!store.is_sealed("alice"), "asked again at once");
+        set.user = "bob".into();
+        let bob = store.save(&set).unwrap();
+        assert_eq!(bob, store.sealed_path_for("bob").unwrap());
+        set.user = "alice".into();
+        let alice = store.save(&set).unwrap();
+        assert_eq!(alice, store.sealed_path_for("alice").unwrap());
+        assert!(!plain.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

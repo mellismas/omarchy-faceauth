@@ -30,8 +30,8 @@ fn fingerprint(p: &Path) -> Result<Fingerprint> {
     })
 }
 
-/// How long a load that finds a set in the clear waits before it asks a TPM
-/// that could not seal once more.
+/// How long loads that find a set in the clear leave a TPM alone after it was
+/// asked, or could not seal.
 const ASK_GAP: Duration = Duration::from_secs(600);
 
 pub struct Store {
@@ -40,8 +40,8 @@ pub struct Store {
     /// an enrolment, before it would refuse to write a sealed set, and now
     /// and then while a set lies in the clear (`ask_in_background`).
     pub(super) sealing: Arc<Mutex<Sealing>>,
-    /// When a load last asked in the background.
-    asked: Mutex<Option<Instant>>,
+    /// When a load last asked in the background, or could not seal a set.
+    pub(super) asked: Arc<Mutex<Option<Instant>>>,
     /// How to re-probe sealing (tests inject one that stays plain).
     probe: fn() -> Sealing,
     /// The credential tool. Tests point it at /bin/false: an unseal from a
@@ -64,7 +64,7 @@ impl Store {
         Self::open_with_probe(dir, Sealing::detect(), Sealing::detect)
     }
 
-    /// A store told whether it seals. It never asks this machine's TPM.
+    /// A store told whether it seals. It never probes this machine's TPM.
     pub fn open_with(dir: impl AsRef<Path>, sealing: Sealing) -> Result<Self> {
         Self::open_with_probe(dir, sealing, || {
             Sealing::Plain("this store does not ask the TPM".into())
@@ -81,7 +81,7 @@ impl Store {
         Ok(Store {
             dir,
             sealing: Arc::new(Mutex::new(sealing)),
-            asked: Mutex::new(None),
+            asked: Arc::default(),
             probe,
             creds_bin: PathBuf::from(SYSTEMD_CREDS),
             cache: Mutex::new(HashMap::new()),
@@ -240,9 +240,17 @@ impl Store {
     }
 
     /// `t` was found in the clear in `plain`: seal it if this machine can,
-    /// otherwise ask the TPM again for the next load.
+    /// otherwise ask the TPM again for the next load. At most one failure per
+    /// `ASK_GAP`, so a TPM in lockout is left alone.
     fn seal_plaintext(&self, t: &UserTemplates, plain: &Path) {
+        let Ok(mut asked) = self.asked.lock() else {
+            return;
+        };
+        if asked.is_some_and(|t| t.elapsed() < ASK_GAP) {
+            return;
+        }
         if self.sealing() != Sealing::Tpm {
+            *asked = Some(Instant::now());
             return self.ask_in_background();
         }
         match self.save(t) {
@@ -252,12 +260,11 @@ impl Store {
                 p.display()
             ),
             Err(e) => {
+                // Only loads wait. One failure is not proof that the machine
+                // cannot seal, so the next save still tries, and is refused
+                // rather than written in the clear.
                 log::warn!("{}: could not seal: {:#}", plain.display(), e);
-                // Not again on the next load: wait for the TPM to work.
-                if let (Ok(mut s), Ok(mut asked)) = (self.sealing.lock(), self.asked.lock()) {
-                    *s = Sealing::Plain(format!("{:#}", e));
-                    *asked = Some(Instant::now());
-                }
+                *asked = Some(Instant::now());
             }
         }
     }
@@ -435,25 +442,26 @@ impl Store {
     }
 
     /// Ask the TPM again without holding up the caller, who may be logging in:
-    /// a broken one can take a minute to say so. At most once per `ASK_GAP`,
-    /// so a TPM in lockout is left alone. The next load acts on the answer.
+    /// a broken one can take a minute to say so. The next load acts on a yes.
     fn ask_in_background(&self) {
-        let Ok(mut asked) = self.asked.lock() else {
-            return;
-        };
-        if asked.is_some_and(|t| t.elapsed() < ASK_GAP) {
-            return;
-        }
-        *asked = Some(Instant::now());
-        let (probe, sealing) = (self.probe, Arc::clone(&self.sealing));
-        std::thread::spawn(move || {
-            if probe() == Sealing::Tpm {
+        let (probe, sealing, asked) = (
+            self.probe,
+            Arc::clone(&self.sealing),
+            Arc::clone(&self.asked),
+        );
+        let ask = move || match probe() {
+            Sealing::Tpm => {
                 log::info!("sealing available again");
-                if let Ok(mut s) = sealing.lock() {
-                    *s = Sealing::Tpm;
+                // The same order as `seal_plaintext`, which holds `asked`.
+                if let (Ok(mut a), Ok(mut s)) = (asked.lock(), sealing.lock()) {
+                    (*a, *s) = (None, Sealing::Tpm);
                 }
             }
-        });
+            Sealing::Plain(why) => log::info!("templates stay in the clear for now: {}", why),
+        };
+        if let Err(e) = std::thread::Builder::new().spawn(ask) {
+            log::warn!("could not ask the TPM again: {}", e);
+        }
     }
 
     /// Whether this store can seal at this moment. A TPM that failed when the
