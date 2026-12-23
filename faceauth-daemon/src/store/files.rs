@@ -145,7 +145,7 @@ impl Store {
     /// A store whose credential tool always fails: for tests that must
     /// never reach the credential service.
     #[cfg(test)]
-    pub(super) fn without_creds(mut self) -> Self {
+    pub(crate) fn without_creds(mut self) -> Self {
         self.creds_bin = PathBuf::from("/bin/false");
         self
     }
@@ -510,30 +510,35 @@ impl Store {
     /// name throughout.
     fn put_in_place(&self, user: &str, new: &Path, target: &Path) -> Result<()> {
         let sealed = self.sealed_path_for(user)?;
-        let unopened = self.starting_over.lock().is_ok_and(|s| s.contains(user));
-        if unopened && sealed.exists() {
-            let aside = self
-                .dir
-                .join(format!("{}.cred.unreadable-{}", user, now_secs()));
+        let unopened = self.starting_over().contains(user) && sealed.exists();
+        let aside = self
+            .dir
+            .join(format!("{}.cred.unreadable-{}", user, now_secs()));
+        if unopened {
             std::fs::hard_link(&sealed, &aside)
                 .with_context(|| format!("set aside {}", sealed.display()))?;
+        }
+        std::fs::rename(new, target)?;
+        if unopened {
             log::warn!(
-                "{}: replaced without being opened; kept as {}",
+                "{}: replaced without being opened; the old one is {}",
                 sealed.display(),
                 aside.display()
             );
         }
-        std::fs::rename(new, target)?;
         self.start_over(user, false);
         Ok(())
     }
 
+    fn starting_over(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.starting_over.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn start_over(&self, user: &str, yes: bool) {
-        let mut s = self.starting_over.lock().unwrap_or_else(|e| e.into_inner());
         if yes {
-            s.insert(user.to_string());
+            self.starting_over().insert(user.to_string());
         } else {
-            s.remove(user);
+            self.starting_over().remove(user);
         }
     }
 

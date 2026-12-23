@@ -23,9 +23,7 @@ impl Authenticator {
     ) -> Outcome {
         match self.run_enroll(user, label, seconds, count, pose) {
             Ok(o) => o,
-            Err(e) => Outcome::Error {
-                message: e.to_string(),
-            },
+            Err(e) => Outcome::failed("enrolment", user, &e),
         }
     }
 

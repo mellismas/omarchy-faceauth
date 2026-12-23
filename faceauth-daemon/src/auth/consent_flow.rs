@@ -132,9 +132,7 @@ impl Authenticator {
             }
             Err(e) => {
                 dialog.hide();
-                return Err(Outcome::Error {
-                    message: e.to_string(),
-                });
+                return Err(Outcome::failed("consent", user, &e));
             }
         };
         self.last_consent.insert(user.to_string(), Instant::now());

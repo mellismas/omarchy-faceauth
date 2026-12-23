@@ -123,7 +123,7 @@ impl std::fmt::Display for UnsealFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             UnsealFailure::Definitive => "the credential tool refused",
-            UnsealFailure::Transient => "the credential service could not be reached",
+            UnsealFailure::Transient => "the credential tool could not tell",
         })
     }
 }
@@ -171,10 +171,7 @@ pub fn is_definitive(e: &anyhow::Error) -> bool {
     if let Some(k) = e.downcast_ref::<UnsealFailure>() {
         return *k == UnsealFailure::Definitive;
     }
-    if e.downcast_ref::<std::io::Error>().is_some() {
-        return false;
-    }
-    true
+    e.downcast_ref::<std::io::Error>().is_none()
 }
 
 /// Seal `plain` to the TPM under credential name `name`, scoped to root; the blob is text.

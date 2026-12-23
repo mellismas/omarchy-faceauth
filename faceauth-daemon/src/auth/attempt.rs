@@ -599,9 +599,7 @@ fn load_enrolled(store: &Store, user: &str) -> std::result::Result<UserTemplates
     match store.load(user) {
         Ok(Some(t)) => Ok(t),
         Ok(None) => Err(Outcome::NotEnrolled),
-        Err(e) => Err(Outcome::Error {
-            message: e.to_string(),
-        }),
+        Err(e) => Err(Outcome::failed("attempt", user, &e)),
     }
 }
 
