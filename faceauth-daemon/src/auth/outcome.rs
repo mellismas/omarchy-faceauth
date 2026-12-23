@@ -159,6 +159,15 @@ impl Default for Cadence {
 }
 
 impl Outcome {
+    /// The outcome for `e`. The caller gets what to do about it, and the
+    /// journal the cause as well: which of its errors the TPM gave, say.
+    pub fn failed(what: &str, user: &str, e: &anyhow::Error) -> Outcome {
+        log::warn!("{} for {}: {:#}", what, user, e);
+        Outcome::Error {
+            message: e.to_string(),
+        }
+    }
+
     /// The outcome as an unprivileged caller may see it: without scores.
     pub fn redacted(self) -> Outcome {
         match self {

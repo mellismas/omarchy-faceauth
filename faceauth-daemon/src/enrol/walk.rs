@@ -118,9 +118,7 @@ pub fn run(a: &mut Authenticator, user: &str, start: &Start) -> Outcome {
     let mut session = None;
     let outcome = match run_inner(a, user, start, step, &mut session) {
         Ok(o) => o,
-        Err(e) => Outcome::Error {
-            message: e.to_string(),
-        },
+        Err(e) => Outcome::failed("enrolment", user, &e),
     };
     // A session still claimed here ended without telling the window (an
     // error after the summon): the window is told now, with the reason,
@@ -145,6 +143,12 @@ fn set_to_add_to(store: &Store, user: &str, uid: u32, step: Step) -> Result<User
         .open_for_enrolment(user)?
         .unwrap_or_else(|| UserTemplates::new(user, uid, faceauth_engine::embed::AURAFACE_FILE));
     if step == Step::Bridge && u.templates.is_empty() {
+        if store.is_starting_over(user) {
+            bail!(
+                "the saved face for {} did not open; try again, and re-enrol if it still fails",
+                user
+            );
+        }
         bail!(
             "no face is enrolled for {}; run `faceauth enroll` first",
             user
@@ -836,6 +840,15 @@ mod enrolled_tests {
         assert!(e.starts_with("no face is enrolled for alice"), "{}", e);
         store.save(&three_looks()).unwrap();
         assert_eq!(set(Step::Bridge).unwrap().templates.len(), 3);
+
+        // A sealed one that does not open is there all the same.
+        let store = Store::open_with_probe(&dir, Sealing::Tpm, || Sealing::Tpm)
+            .unwrap()
+            .without_creds();
+        std::fs::write(dir.join("alice.cred"), "damaged").unwrap();
+        std::fs::remove_file(dir.join("alice.json")).unwrap();
+        let e = set_to_add_to(&store, "alice", 1000, Step::Bridge).unwrap_err();
+        assert!(e.to_string().contains("did not open; try again"), "{}", e);
         let _ = std::fs::remove_dir_all(dir);
     }
 
