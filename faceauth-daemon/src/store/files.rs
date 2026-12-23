@@ -11,7 +11,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq)]
 struct Fingerprint {
@@ -39,11 +40,21 @@ fn remove_leftover(plain: &Path) {
     }
 }
 
+/// A TPM that could not seal is asked again at most this often by loads.
+const ASK_GAP: Duration = Duration::from_secs(600);
+
+/// How long an enrolment waits for the TPM's answer. A broken TPM can take a
+/// minute, and whoever asked to enrol gives up long before that.
+const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+
 pub struct Store {
     dir: PathBuf,
-    /// Fixed at open, except that a store which failed its probe re-tries
-    /// once before it would otherwise write plaintext over a sealed file.
-    sealing: Mutex<Sealing>,
+    /// Decided at open. A store that could not seal then asks again before
+    /// an enrolment, before it would refuse to write a sealed set, and now
+    /// and then while a set lies in the clear (`ask_in_background`).
+    sealing: Arc<Mutex<Sealing>>,
+    /// When a load last asked in the background.
+    asked: Mutex<Option<Instant>>,
     /// How to re-probe sealing (tests inject one that stays plain).
     probe: fn() -> Sealing,
     /// The credential tool. Tests point it at /bin/false: an unseal from a
@@ -63,11 +74,14 @@ pub struct Store {
 impl Store {
     /// Open the store, detecting whether this machine can seal.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with(dir, Sealing::detect())
+        Self::open_with_probe(dir, Sealing::detect(), Sealing::detect)
     }
 
+    /// A store told whether it seals. It never probes this machine's TPM.
     pub fn open_with(dir: impl AsRef<Path>, sealing: Sealing) -> Result<Self> {
-        Self::open_with_probe(dir, sealing, Sealing::detect)
+        Self::open_with_probe(dir, sealing, || {
+            Sealing::Plain("this store does not ask the TPM".into())
+        })
     }
 
     pub fn open_with_probe(
@@ -79,7 +93,8 @@ impl Store {
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         Ok(Store {
             dir,
-            sealing: Mutex::new(sealing),
+            sealing: Arc::new(Mutex::new(sealing)),
+            asked: Mutex::new(None),
             probe,
             creds_bin: PathBuf::from(SYSTEMD_CREDS),
             cache: Mutex::new(HashMap::new()),
@@ -232,18 +247,77 @@ impl Store {
         let text =
             std::fs::read_to_string(&plain).with_context(|| format!("read {}", plain.display()))?;
         let t = self.parse(&text, &plain, user)?;
-        if let (Some(t), Sealing::Tpm) = (&t, &self.sealing()) {
-            // Found in the clear on a machine that can seal: seal it now.
-            match self.save(t) {
-                Ok(p) => log::info!(
-                    "{}: sealed to the TPM as {}, plaintext removed",
-                    plain.display(),
-                    p.display()
-                ),
-                Err(e) => log::warn!("{}: could not seal: {:#}", plain.display(), e),
-            }
+        if let Some(t) = &t {
+            self.seal_plaintext(t, &plain);
         }
         Ok(t)
+    }
+
+    /// `t` was found in the clear in `plain`: seal it if this machine can,
+    /// otherwise ask the TPM again, for the next load to act on.
+    fn seal_plaintext(&self, t: &UserTemplates, plain: &Path) {
+        if self.sealing() != Sealing::Tpm {
+            return self.ask_in_background();
+        }
+        match self.save(t) {
+            Ok(p) => log::info!(
+                "{}: sealed to the TPM as {}, plaintext removed",
+                plain.display(),
+                p.display()
+            ),
+            Err(e) => log::warn!("{}: could not seal: {:#}", plain.display(), e),
+        }
+    }
+
+    /// Ask the TPM again, on a thread of its own. A yes counts whenever it
+    /// comes, even when nobody waits for it any more.
+    fn ask(&self) -> Result<mpsc::Receiver<Sealing>> {
+        let (probe, sealing) = (self.probe, Arc::clone(&self.sealing));
+        let (tell, answer) = mpsc::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let now = probe();
+                match &now {
+                    Sealing::Tpm => {
+                        log::info!("sealing available again");
+                        if let Ok(mut s) = sealing.lock() {
+                            *s = Sealing::Tpm;
+                        }
+                    }
+                    Sealing::Plain(why) => log::info!("still cannot seal: {}", why),
+                }
+                let _ = tell.send(now);
+            })
+            .context("could not ask the TPM again")?;
+        Ok(answer)
+    }
+
+    /// Ask without holding up the caller, who may be logging in: the next
+    /// load acts on a yes. At most once per `ASK_GAP`, so a TPM in lockout is
+    /// left alone.
+    fn ask_in_background(&self) {
+        match self.asked.lock() {
+            Ok(mut a) if a.is_none_or(|t| t.elapsed() >= ASK_GAP) => *a = Some(Instant::now()),
+            _ => return,
+        }
+        if let Err(e) = self.ask() {
+            log::warn!("{:#}", e);
+        }
+    }
+
+    /// Whether this store can seal at this moment. A TPM that failed when the
+    /// daemon started may work by now, so a store that could not seal asks
+    /// again; one that can is not asked. No answer in time is a no.
+    fn sealing_now(&self) -> Sealing {
+        let was = self.sealing();
+        if was == Sealing::Tpm {
+            return was;
+        }
+        let answer = self.ask().map(|a| a.recv_timeout(ANSWER_WITHIN));
+        match answer {
+            Ok(Ok(now)) => now,
+            _ => was,
+        }
     }
 
     /// Write atomically (temp file, fsync, rename, directory fsync) with
@@ -275,18 +349,12 @@ impl Store {
         let sealed_path = self.sealed_path_for(&t.user)?;
         let plain_path = self.path_for(&t.user)?;
         let mut sealing = self.sealing();
-        if let (Sealing::Plain(why), true) = (&sealing, sealed_path.exists()) {
-            // Sealed templates exist and this process could not seal at
-            // start: give the TPM one more chance, then refuse rather than
-            // downgrade a sealed store to plaintext.
-            let again = (self.probe)();
-            if again == Sealing::Tpm {
-                log::info!("sealing available again (was: {})", why);
-                if let Ok(mut s) = self.sealing.lock() {
-                    *s = Sealing::Tpm;
-                }
-                sealing = Sealing::Tpm;
-            } else {
+        if sealed_path.exists() {
+            // Sealed templates exist: give a TPM that could not seal at
+            // start one more chance, then refuse rather than downgrade a
+            // sealed store to plaintext.
+            sealing = self.sealing_now();
+            if let Sealing::Plain(why) = &sealing {
                 bail!("templates for {} are sealed and this daemon cannot seal ({}); refusing to write them in plaintext", t.user, why);
             }
         }
@@ -435,8 +503,8 @@ impl Store {
     /// after setting them aside, would be the downgrade sticky sealing
     /// refuses. Delete the templates first, deliberately (F2).
     pub fn check_can_replace(&self, user: &str) -> Result<()> {
-        if let (Sealing::Plain(why), true) = (self.sealing(), self.is_sealed(user)) {
-            bail!("templates for {} are sealed and this daemon cannot seal ({}); enrolment refused rather than downgrade them to plaintext. Delete them first if that is intended", user, why);
+        if let (Sealing::Plain(why), true) = (self.sealing_now(), self.is_sealed(user)) {
+            bail!("templates for {} are sealed and this daemon cannot seal ({}); enrolment refused rather than downgrade them to plaintext. Try again later; delete them only if this machine will never seal again", user, why);
         }
         Ok(())
     }

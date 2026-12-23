@@ -504,6 +504,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir2);
     }
 
+    /// A daemon that started while the TPM was failing is not stuck with that
+    /// answer: enrolment asks again, so a sealed set can be added to and a new
+    /// one is sealed, without a restart.
+    #[test]
+    fn enrolment_seals_again_once_the_tpm_works() {
+        let (dir, _, plain) = alice_in_the_clear("openenrol-recovered");
+        let recovered = || {
+            let failed = Sealing::Plain("TPM probe failed: No locks available".into());
+            let mut store = Store::open_with_probe(&dir, failed, || Sealing::Tpm).unwrap();
+            store.creds_bin = script(&dir, "creds-echo.sh", "cat");
+            store
+        };
+        let store = recovered();
+        std::fs::rename(&plain, store.sealed_path_for("alice").unwrap()).unwrap();
+        let mut set = store.open_for_enrolment("alice").unwrap().unwrap();
+        assert_eq!(set.templates.len(), 1);
+
+        let store = recovered();
+        assert!(store.open_for_enrolment("bob").unwrap().is_none());
+        set.user = "bob".into();
+        let saved = store.save(&set).unwrap();
+        assert_eq!(saved, store.sealed_path_for("bob").unwrap());
+        assert!(!store.path_for("bob").unwrap().exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A TPM that does not answer holds up an enrolment for a few seconds,
+    /// not until the client has given up on it.
+    #[test]
+    fn enrolment_does_not_wait_for_a_tpm_that_hangs() {
+        use std::time::{Duration, Instant};
+        let (dir, _, _) = alice_in_the_clear("openenrol-hangs");
+        let store = Store::open_with_probe(&dir, Sealing::Plain("hangs".into()), || {
+            std::thread::sleep(Duration::from_secs(20));
+            Sealing::Tpm
+        })
+        .unwrap();
+        let started = Instant::now();
+        assert!(store.open_for_enrolment("alice").unwrap().is_some());
+        assert!(started.elapsed() < Duration::from_secs(12), "waited it out");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A set saved in the clear while the TPM was failing is sealed once the
+    /// TPM works, without an enrolment or a restart. The load that asks does
+    /// not wait for the answer, and a TPM that keeps failing is asked once,
+    /// however many loads there are.
+    #[test]
+    fn a_plaintext_set_is_sealed_once_the_tpm_works() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let (dir, _, plain) = alice_in_the_clear("reseal");
+        for (probe, works) in [
+            (
+                (|| {
+                    ASKED.fetch_add(1, SeqCst);
+                    Sealing::Plain("still failing".into())
+                }) as fn() -> Sealing,
+                false,
+            ),
+            (|| Sealing::Tpm, true),
+        ] {
+            let failing = Sealing::Plain("failing".into());
+            let mut store = Store::open_with_probe(&dir, failing, probe).unwrap();
+            store.creds_bin = script(&dir, "creds-echo.sh", "cat");
+            let end = std::time::Instant::now()
+                + std::time::Duration::from_secs(if works { 10 } else { 1 });
+            while plain.exists() && std::time::Instant::now() < end {
+                assert_eq!(store.load("alice").unwrap().unwrap().templates.len(), 1);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(store.is_sealed("alice"), works, "sealed");
+            assert_eq!(plain.exists(), !works, "in the clear");
+            assert_eq!(ASKED.load(SeqCst), 1, "one question, however many loads");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The tool's words alone are not enough: when the TPM fails on a test
     /// value too, the fault is the TPM's and the sealed set stays.
     #[test]
