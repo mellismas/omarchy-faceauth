@@ -386,7 +386,9 @@ impl Store {
     /// Enrolment's recovery, narrowed to what it is for: the blob goes aside
     /// only when `e` is the credential tool's verdict on it (or a parse
     /// failure of what it decrypted). A TPM that is busy, missing from the
-    /// sandbox, or slow is not a reason to discard a good set (F2).
+    /// sandbox, or slow is not a reason to discard a good set (F2). The
+    /// tool's words are not proof: a TPM that fails on a fresh test value
+    /// too is itself at fault, whatever was said about the blob.
     pub fn set_aside_if_unreadable(
         &self,
         user: &str,
@@ -394,6 +396,9 @@ impl Store {
     ) -> Result<Option<PathBuf>> {
         if !is_definitive(e) {
             return Ok(None);
+        }
+        if let Sealing::Plain(why) = (self.probe)() {
+            bail!("templates for {} are kept, because this machine cannot open a freshly sealed test value either ({}); try again later: {:#}", user, why, e);
         }
         self.set_aside_unreadable(user)
     }
