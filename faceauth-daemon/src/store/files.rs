@@ -29,6 +29,16 @@ fn fingerprint(p: &Path) -> Result<Fingerprint> {
     })
 }
 
+/// The sealed set that replaced `plain` opens, so a copy in the clear, left
+/// by a crash before `save` could remove it, has no use any more.
+fn remove_leftover(plain: &Path) {
+    match std::fs::remove_file(plain) {
+        Ok(()) => log::warn!("{}: removed, the sealed set replaced it", plain.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log::warn!("{}: could not remove it: {}", plain.display(), e),
+    }
+}
+
 pub struct Store {
     dir: PathBuf,
     /// Fixed at open, except that a store which failed its probe re-tries
@@ -212,6 +222,7 @@ impl Store {
                 if let Ok(mut c) = self.cache.lock() {
                     c.insert(user.to_string(), (fp, t.clone()));
                 }
+                remove_leftover(&plain);
             }
             return Ok(t);
         }
@@ -283,7 +294,7 @@ impl Store {
         let (target, bytes, remove) = match &sealing {
             Sealing::Tpm => (
                 sealed_path,
-                seal(&self.creds_bin, &cred_name(&t.user), json.as_bytes())?,
+                self.seal_checked(&t.user, json.as_bytes(), &plain_path)?,
                 Some(plain_path),
             ),
             Sealing::Plain(_) => (plain_path, json.into_bytes(), None),
@@ -396,6 +407,21 @@ impl Store {
             return Ok(None);
         }
         self.set_aside_unreadable(user)
+    }
+
+    /// Seal `json`. While `plain` exists it is the only copy known to open, so
+    /// the sealed one is opened and compared before it may replace it.
+    fn seal_checked(&self, user: &str, json: &[u8], plain: &Path) -> Result<Vec<u8>> {
+        let name = cred_name(user);
+        let blob = seal(&self.creds_bin, &name, json)?;
+        if plain.exists() {
+            let back = unseal(&self.creds_bin, &name, &blob)
+                .with_context(|| format!("open the sealed copy of {}", plain.display()))?;
+            if back != json {
+                bail!("the sealed copy of {} differs from it", plain.display());
+            }
+        }
+        Ok(blob)
     }
 
     /// May a fresh set be written for this user? Not when sealed templates
