@@ -580,11 +580,9 @@ mod watch_tests {
         );
     }
 
-    /// A hidden face (no face found) holds the clock in both modes, and
-    /// only with a matching shape. Without a reference frame there is no
-    /// shape, so the hold does not apply and the clock runs.
-    #[test]
-    fn a_hidden_face_holds_the_clock_in_both_modes_and_only_with_a_shape() {
+    /// A textured frame, and the user confirmed in it: the sighting that
+    /// gives the watch its shape reference.
+    fn confirmed_sighting() -> (Grey, Observation) {
         let mut frame = Grey::new(120, 120);
         frame
             .data
@@ -599,6 +597,20 @@ mod watch_tests {
             identity: Some(true),
             near_miss: false,
         };
+        (frame, seen)
+    }
+
+    /// The tick at which a new watch, fed `looks`, first asks for the lock.
+    fn fresh_watch_lock(looks: &[Observation], mode: PresenceMode) -> Option<usize> {
+        first_lock(&mut Watch::new(cfg()), Instant::now(), looks, mode)
+    }
+
+    /// A hidden face (no face found) holds the clock in both modes, and
+    /// only with a matching shape. Without a reference frame there is no
+    /// shape, so the hold does not apply and the clock runs.
+    #[test]
+    fn a_hidden_face_holds_the_clock_in_both_modes_and_only_with_a_shape() {
+        let (frame, seen) = confirmed_sighting();
         let hidden = Observation {
             face: false,
             attentive: false,
@@ -609,16 +621,13 @@ mod watch_tests {
         };
         let mut looks = vec![seen.clone()];
         looks.extend((0..8).map(|_| hidden.clone()));
-        let t0 = Instant::now();
-        let mut w = Watch::new(cfg());
         assert_eq!(
-            first_lock(&mut w, t0, &looks, PresenceMode::Default),
+            fresh_watch_lock(&looks, PresenceMode::Default),
             None,
             "default: the same shape under the box holds the clock"
         );
-        let mut w = Watch::new(cfg());
         assert_eq!(
-            first_lock(&mut w, t0, &looks, PresenceMode::Secure),
+            fresh_watch_lock(&looks, PresenceMode::Secure),
             None,
             "secure: the same shape holds it too"
         );
@@ -633,11 +642,7 @@ mod watch_tests {
         };
         let mut looks = vec![unchecked];
         looks.extend((0..8).map(|_| hidden.clone()));
-        let mut w = Watch::new(cfg());
-        assert_eq!(
-            first_lock(&mut w, t0, &looks, PresenceMode::Default),
-            Some(5)
-        );
+        assert_eq!(fresh_watch_lock(&looks, PresenceMode::Default), Some(5));
         let stranger = Observation {
             identity: Some(false),
             near_miss: false,
@@ -645,9 +650,8 @@ mod watch_tests {
         };
         let mut looks = vec![seen.clone(), stranger.clone(), stranger];
         looks.extend((0..8).map(|_| hidden.clone()));
-        let mut w = Watch::new(cfg());
         assert_eq!(
-            first_lock(&mut w, t0, &looks, PresenceMode::Default),
+            fresh_watch_lock(&looks, PresenceMode::Default),
             None,
             "the reference from the user's own sighting still holds for the hidden face"
         );
@@ -660,20 +664,7 @@ mod watch_tests {
     /// points called that face attentive and it held on its own.
     #[test]
     fn a_partly_hidden_face_holds_the_clock_through_the_shape_in_both_modes() {
-        let mut frame = Grey::new(120, 120);
-        frame
-            .data
-            .iter_mut()
-            .enumerate()
-            .for_each(|(i, v)| *v = (i % 251) as u8);
-        let seen = Observation {
-            face: true,
-            attentive: true,
-            frame: Some(frame.clone()),
-            bbox: Some([20.0, 10.0, 40.0, 40.0]),
-            identity: Some(true),
-            near_miss: false,
-        };
+        let (frame, seen) = confirmed_sighting();
         let chin = |identity| Observation {
             face: true,
             attentive: false,
@@ -686,16 +677,13 @@ mod watch_tests {
         // covered crop fails. Neither holds by itself.
         let mut looks = vec![seen.clone()];
         looks.extend((0..8).map(|i| chin(if i % 3 == 2 { Some(false) } else { None })));
-        let t0 = Instant::now();
-        let mut w = Watch::new(cfg());
         assert_eq!(
-            first_lock(&mut w, t0, &looks, PresenceMode::Default),
+            fresh_watch_lock(&looks, PresenceMode::Default),
             None,
             "default: the shape under the box holds for a face the mesh cannot read"
         );
-        let mut w = Watch::new(cfg());
         assert_eq!(
-            first_lock(&mut w, t0, &looks, PresenceMode::Secure),
+            fresh_watch_lock(&looks, PresenceMode::Secure),
             None,
             "secure: the user's own hand over the face is not a stranger"
         );
@@ -708,15 +696,13 @@ mod watch_tests {
             frame: Some(other.clone()),
             ..chin(if i % 3 == 2 { Some(false) } else { None })
         }));
-        let mut w = Watch::new(cfg());
         assert_eq!(
-            first_lock(&mut w, t0, &looks, PresenceMode::Default),
+            fresh_watch_lock(&looks, PresenceMode::Default),
             Some(10),
             "default: two failed checks, then the clock runs out"
         );
-        let mut w = Watch::new(cfg());
         assert_eq!(
-            first_lock(&mut w, t0, &looks, PresenceMode::Secure),
+            fresh_watch_lock(&looks, PresenceMode::Secure),
             Some(4),
             "secure: the first failed check on a changed chair locks at once"
         );
@@ -728,20 +714,7 @@ mod watch_tests {
     /// mode runs its clock once the two strikes are in.
     #[test]
     fn an_attentive_face_that_fails_its_check_gets_no_shape_hold() {
-        let mut frame = Grey::new(120, 120);
-        frame
-            .data
-            .iter_mut()
-            .enumerate()
-            .for_each(|(i, v)| *v = (i % 251) as u8);
-        let seen = Observation {
-            face: true,
-            attentive: true,
-            frame: Some(frame.clone()),
-            bbox: Some([20.0, 10.0, 40.0, 40.0]),
-            identity: Some(true),
-            near_miss: false,
-        };
+        let (_, seen) = confirmed_sighting();
         let stranger = Observation {
             identity: Some(false),
             near_miss: false,
@@ -749,10 +722,8 @@ mod watch_tests {
         };
         let mut looks = vec![seen];
         looks.extend((0..8).map(|_| stranger.clone()));
-        let t0 = Instant::now();
-        let mut w = Watch::new(cfg());
         assert_eq!(
-            first_lock(&mut w, t0, &looks, PresenceMode::Secure),
+            fresh_watch_lock(&looks, PresenceMode::Secure),
             Some(2),
             "secure: the first failed check on a face looking at the screen locks"
         );
@@ -765,20 +736,7 @@ mod watch_tests {
     /// shape or not; a near miss over a changed chair holds nothing.
     #[test]
     fn secure_mode_holds_a_near_miss_or_an_unread_face_through_the_shape() {
-        let mut frame = Grey::new(120, 120);
-        frame
-            .data
-            .iter_mut()
-            .enumerate()
-            .for_each(|(i, v)| *v = (i % 251) as u8);
-        let seen = Observation {
-            face: true,
-            attentive: true,
-            frame: Some(frame.clone()),
-            bbox: Some([20.0, 10.0, 40.0, 40.0]),
-            identity: Some(true),
-            near_miss: false,
-        };
+        let (_, seen) = confirmed_sighting();
         let near = Observation {
             identity: Some(false),
             near_miss: true,
@@ -788,13 +746,11 @@ mod watch_tests {
             identity: None,
             ..seen.clone()
         };
-        let t0 = Instant::now();
         for (what, look) in [("near miss", &near), ("no signal", &unread)] {
             let mut looks = vec![seen.clone()];
             looks.extend((0..8).map(|_| look.clone()));
-            let mut w = Watch::new(cfg());
             assert_eq!(
-                first_lock(&mut w, t0, &looks, PresenceMode::Secure),
+                fresh_watch_lock(&looks, PresenceMode::Secure),
                 None,
                 "secure: a {} with the same shape holds",
                 what
@@ -807,9 +763,8 @@ mod watch_tests {
         };
         let mut looks = vec![seen.clone(), far];
         looks.extend((0..4).map(|_| unread.clone()));
-        let mut w = Watch::new(cfg());
         assert_eq!(
-            first_lock(&mut w, t0, &looks, PresenceMode::Secure),
+            fresh_watch_lock(&looks, PresenceMode::Secure),
             Some(2),
             "secure: a wide miss on a face turned to the screen locks at once"
         );
@@ -820,9 +775,8 @@ mod watch_tests {
             frame: Some(other.clone()),
             ..near.clone()
         }));
-        let mut w = Watch::new(cfg());
         assert_eq!(
-            first_lock(&mut w, t0, &looks, PresenceMode::Secure),
+            fresh_watch_lock(&looks, PresenceMode::Secure),
             Some(2),
             "secure: a near miss over a changed chair locks"
         );

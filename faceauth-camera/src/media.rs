@@ -3,7 +3,7 @@
 
 use crate::sys::*;
 use anyhow::{bail, Context, Result};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -62,31 +62,13 @@ const LINK_HEADROOM: usize = 16;
 impl MediaDevice {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("open {}", path.display()))?;
+        let file = open_node(&path)?;
         Ok(MediaDevice { file, path })
     }
 
     /// Every `/dev/media*` on the system, in name order.
     pub fn enumerate() -> Vec<PathBuf> {
-        let mut v: Vec<PathBuf> = std::fs::read_dir("/dev")
-            .map(|rd| {
-                rd.filter_map(|e| e.ok())
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|n| n.starts_with("media"))
-                            .unwrap_or(false)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        v.sort();
-        v
+        dev_nodes(Path::new("/dev"), "media")
     }
 
     pub fn path(&self) -> &Path {
@@ -183,5 +165,50 @@ impl MediaDevice {
                 e
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `/dev/media*` in name order, against a listing built another way. On a
+    /// machine without a media controller both sides are empty.
+    #[test]
+    fn enumerate_lists_the_media_nodes_in_name_order() {
+        let mut want = Vec::new();
+        for entry in std::fs::read_dir("/dev").unwrap() {
+            let Ok(name) = entry.unwrap().file_name().into_string() else {
+                continue;
+            };
+            if name.get(..5) == Some("media") {
+                want.push(format!("/dev/{name}"));
+            }
+        }
+        want.sort_unstable();
+        let got: Vec<String> = MediaDevice::enumerate()
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    /// The graph node opens for reading and writing (link setup needs both),
+    /// and a failure names the path and keeps the OS error under it.
+    #[test]
+    fn a_media_node_opens_read_write_or_names_the_path() {
+        let missing = MediaDevice::open("/nonexistent/media0").err().unwrap();
+        assert_eq!(missing.to_string(), "open /nonexistent/media0");
+        assert_eq!(
+            missing
+                .downcast_ref::<std::io::Error>()
+                .and_then(|io| io.raw_os_error()),
+            Some(libc::ENOENT)
+        );
+        let m = MediaDevice::open("/dev/null").unwrap();
+        assert_eq!(m.path(), Path::new("/dev/null"));
+        // SAFETY: F_GETFL on a descriptor `m` holds open; no pointer argument.
+        let flags = unsafe { libc::fcntl(m.file.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDWR);
     }
 }

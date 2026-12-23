@@ -86,30 +86,10 @@ fn main() -> Result<()> {
                     user
                 );
                 let o = faceauth_daemon::server::enrol_session(&socket, &user, label, start_at)?;
-                return match &o {
-                    faceauth_daemon::auth::Outcome::Enrolled {
-                        added,
-                        total,
-                        consistency_min,
-                        consistency_mean,
-                        path,
-                    } => {
-                        println!("Saved {} templates ({} new) to {}", total, added, path);
-                        println!(
-                            "Template self-consistency (pairwise cosine): min {:.3} mean {:.3}",
-                            consistency_min, consistency_mean
-                        );
-                        println!("{}", at_rest_note(path));
-                        Ok(())
-                    }
-                    faceauth_daemon::auth::Outcome::Error { message } => {
-                        Err(anyhow!("enrolment failed: {}", message))
-                    }
-                    other => Err(anyhow!(
-                        "enrolment failed: {}",
-                        serde_json::to_string(other)?
-                    )),
-                };
+                if let faceauth_daemon::auth::Outcome::Error { message } = &o {
+                    bail!("enrolment failed: {}", message);
+                }
+                return report_enrolled(&o);
             }
             let seconds: f32 = opt(rest, "--seconds").unwrap_or("12").parse()?;
             let count: usize = opt(rest, "--count").unwrap_or("10").parse()?;
@@ -118,30 +98,10 @@ fn main() -> Result<()> {
                 user, seconds as u32
             );
             let o = faceauth_daemon::server::enroll(&socket, &user, label, seconds, count, None)?;
-            match &o {
-                faceauth_daemon::auth::Outcome::Enrolled {
-                    added,
-                    total,
-                    consistency_min,
-                    consistency_mean,
-                    path,
-                } => {
-                    println!("Saved {} templates ({} new) to {}", total, added, path);
-                    println!(
-                        "Template self-consistency (pairwise cosine): min {:.3} mean {:.3}",
-                        consistency_min, consistency_mean
-                    );
-                    println!("{}", at_rest_note(path));
-                    Ok(())
-                }
-                other => bail!("enrolment failed: {}", serde_json::to_string(other)?),
-            }
+            report_enrolled(&o)
         }
         ["templates", "delete", rest @ ..] => {
-            only_flags(rest, &["--socket", "--user"])?;
-            let socket =
-                PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
-            let user = user_arg(rest)?;
+            let (socket, user) = socket_and_user(rest)?;
             let o = faceauth_daemon::server::delete_templates(&socket, &user)?;
             finish(&o)
         }
@@ -149,18 +109,12 @@ fn main() -> Result<()> {
         ["doctor", rest @ ..] => doctor(rest),
         ["enrol-control", word, rest @ ..] => {
             // From the enrolment window: continue, redo or cancel.
-            only_flags(rest, &["--socket", "--user"])?;
-            let socket =
-                PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
-            let user = user_arg(rest)?;
+            let (socket, user) = socket_and_user(rest)?;
             let o = faceauth_daemon::server::enrol_control(&socket, &user, word)?;
             finish(&o)
         }
         ["probe", rest @ ..] => {
-            only_flags(rest, &["--socket", "--user"])?;
-            let socket =
-                PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
-            let user = user_arg(rest)?;
+            let (socket, user) = socket_and_user(rest)?;
             let o = faceauth_daemon::server::probe(&socket, &user, Duration::from_secs(5))?;
             finish(&o)
         }
@@ -173,11 +127,7 @@ fn main() -> Result<()> {
             // A config that does not parse is not replaced by one that only
             // holds [presence]: the administrator's other keys would go with
             // it. A missing file starts empty (F4).
-            let text = match std::fs::read_to_string(&cfg_path) {
-                Ok(t) => t,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(e) => return Err(e).with_context(|| format!("read {}", cfg_path)),
-            };
+            let text = read_config(&cfg_path)?;
             // Without --away-seconds the saved away times stay, "never"
             // included.
             let away = away_flag(opt(rest, "--away-seconds"))?;
@@ -290,78 +240,12 @@ fn main() -> Result<()> {
             finish(&o)
         }
         ["presence", "obscured-lock", rest @ ..] => {
-            // Root: save the obscured face lock times without touching
-            // whether the walk-away lock is on. The running daemon reads its
-            // config at start, so it restarts only when the watch is on.
-            let cfg_path = opt(rest, "--config")
-                .unwrap_or("/etc/faceauth/config.toml")
-                .to_string();
             let keys = obscured_keys(opt(rest, "--default"), opt(rest, "--secure"))?;
-            let text = match std::fs::read_to_string(&cfg_path) {
-                Ok(t) => t,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(e) => return Err(e).with_context(|| format!("read {}", cfg_path)),
-            };
-            let edited = lock_time_edit(&text, &cfg_path, &keys)?;
-            write_config_atomically(&cfg_path, &edited)
-                .with_context(|| format!("write {} (run as root)", cfg_path))?;
-            let on = faceauth_daemon::config::Config::from_text(&edited, &cfg_path)
-                .map(|c| c.presence.enabled)
-                .unwrap_or(false);
-            if on {
-                let st = std::process::Command::new("/usr/bin/systemctl")
-                    .args(["restart", "faceauth.service"])
-                    .status()
-                    .context("run /usr/bin/systemctl")?;
-                if !st.success() {
-                    bail!(
-                        "obscured face lock time written to {}, but the service did not restart ({}); see `systemctl status faceauth.service`",
-                        cfg_path,
-                        st
-                    );
-                }
-                println!("obscured face lock time saved; service restarted");
-            } else {
-                println!("obscured face lock time saved; the walk-away lock stays off");
-            }
-            Ok(())
+            save_lock_times(rest, &keys, "obscured face lock time")
         }
         ["presence", "away-time", rest @ ..] => {
-            // Root: save the away times without touching whether the
-            // walk-away lock is on. The running daemon reads its config at
-            // start, so it restarts only when the watch is on.
-            let cfg_path = opt(rest, "--config")
-                .unwrap_or("/etc/faceauth/config.toml")
-                .to_string();
             let keys = away_keys(opt(rest, "--default"), opt(rest, "--secure"))?;
-            let text = match std::fs::read_to_string(&cfg_path) {
-                Ok(t) => t,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(e) => return Err(e).with_context(|| format!("read {}", cfg_path)),
-            };
-            let edited = lock_time_edit(&text, &cfg_path, &keys)?;
-            write_config_atomically(&cfg_path, &edited)
-                .with_context(|| format!("write {} (run as root)", cfg_path))?;
-            let on = faceauth_daemon::config::Config::from_text(&edited, &cfg_path)
-                .map(|c| c.presence.enabled)
-                .unwrap_or(false);
-            if on {
-                let st = std::process::Command::new("/usr/bin/systemctl")
-                    .args(["restart", "faceauth.service"])
-                    .status()
-                    .context("run /usr/bin/systemctl")?;
-                if !st.success() {
-                    bail!(
-                        "away time written to {}, but the service did not restart ({}); see `systemctl status faceauth.service`",
-                        cfg_path,
-                        st
-                    );
-                }
-                println!("away time saved; service restarted");
-            } else {
-                println!("away time saved; the walk-away lock stays off");
-            }
-            Ok(())
+            save_lock_times(rest, &keys, "away time")
         }
         ["presence", "mode", rest @ ..] => {
             // As the watched user, over the socket: no argument reads the
@@ -409,10 +293,7 @@ fn main() -> Result<()> {
             // user is watched, and if so what the watch last decided.
             // Root and the watched user get the decision; anyone else
             // only the mode (H16).
-            only_flags(rest, &["--socket", "--user"])?;
-            let socket =
-                PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
-            let user = user_arg(rest)?;
+            let (socket, user) = socket_and_user(rest)?;
             let o = faceauth_daemon::server::presence_mode(&socket, &user, "query")?;
             finish(&o)
         }
@@ -435,6 +316,77 @@ fn main() -> Result<()> {
         }
         _ => usage(),
     }
+}
+
+/// `--socket` and `--user`, for a command that takes no other flag.
+fn socket_and_user(rest: &[&str]) -> Result<(PathBuf, String)> {
+    only_flags(rest, &["--socket", "--user"])?;
+    let socket = PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
+    Ok((socket, user_arg(rest)?))
+}
+
+/// Print what an enrolment saved; any other answer is the error, whole.
+fn report_enrolled(o: &faceauth_daemon::auth::Outcome) -> Result<()> {
+    match o {
+        faceauth_daemon::auth::Outcome::Enrolled {
+            added,
+            total,
+            consistency_min,
+            consistency_mean,
+            path,
+        } => {
+            println!("Saved {} templates ({} new) to {}", total, added, path);
+            println!(
+                "Template self-consistency (pairwise cosine): min {:.3} mean {:.3}",
+                consistency_min, consistency_mean
+            );
+            println!("{}", at_rest_note(path));
+            Ok(())
+        }
+        other => bail!("enrolment failed: {}", serde_json::to_string(other)?),
+    }
+}
+
+/// The config's text to edit; a missing file starts empty (F4).
+fn read_config(path: &str) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("read {}", path)),
+    }
+}
+
+/// Root: save the lock times in `keys` without touching whether the
+/// walk-away lock is on; `name` is what the messages call them. The running
+/// daemon reads its config at start, so it restarts only when the watch is
+/// on.
+fn save_lock_times(rest: &[&str], keys: &[(&str, String)], name: &str) -> Result<()> {
+    let cfg_path = opt(rest, "--config").unwrap_or("/etc/faceauth/config.toml");
+    let text = read_config(cfg_path)?;
+    let edited = lock_time_edit(&text, cfg_path, keys)?;
+    write_config_atomically(cfg_path, &edited)
+        .with_context(|| format!("write {} (run as root)", cfg_path))?;
+    let on = faceauth_daemon::config::Config::from_text(&edited, cfg_path)
+        .map(|c| c.presence.enabled)
+        .unwrap_or(false);
+    if on {
+        let st = std::process::Command::new("/usr/bin/systemctl")
+            .args(["restart", "faceauth.service"])
+            .status()
+            .context("run /usr/bin/systemctl")?;
+        if !st.success() {
+            bail!(
+                "{} written to {}, but the service did not restart ({}); see `systemctl status faceauth.service`",
+                name,
+                cfg_path,
+                st
+            );
+        }
+        println!("{} saved; service restarted", name);
+    } else {
+        println!("{} saved; the walk-away lock stays off", name);
+    }
+    Ok(())
 }
 
 extern "C" {

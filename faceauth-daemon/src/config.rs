@@ -284,6 +284,21 @@ fn walk_unknown(doc: &toml::Table, known: &toml::Table, table: &str, out: &mut V
 mod tests {
     use super::*;
 
+    /// The config `bad` is refused as one the daemon will not start on.
+    #[track_caller]
+    fn assert_refuses_to_start(bad: &str) {
+        let e = Config::from_text(bad, "test")
+            .err()
+            .map(|e| format!("{:#}", e))
+            .unwrap_or_default();
+        assert!(
+            e.contains("refusing to start"),
+            "{:?} should refuse: {}",
+            bad,
+            e
+        );
+    }
+
     #[test]
     fn misplaced_and_misspelt_keys_are_named() {
         let text = "accept_threshold = 0.70\nacept_threshold = 0.9\n[presence]\nenabled = false\naccept_threshold = 0.85\nrequired_matches = 3\nmodee = \"secure\"\n";
@@ -409,16 +424,7 @@ mod tests {
             "[unlock]\nbattery_probe_seconds = { balanced = -1.0 }",
             "[unlock]\nbattery_probe_seconds = { power-saver = 0.0 }",
         ] {
-            let e = Config::from_text(bad, "test")
-                .err()
-                .map(|e| format!("{:#}", e))
-                .unwrap_or_default();
-            assert!(
-                e.contains("refusing to start"),
-                "{:?} should refuse: {}",
-                bad,
-                e
-            );
+            assert_refuses_to_start(bad);
         }
         assert!(Config::from_text("[unlock]\nprobe_seconds = \"fast\"", "test").is_err());
         let warned = unknown_keys("[unlock]\nbattery_probe_seconds = { power_saver = 8.0 }\n");
@@ -439,16 +445,7 @@ mod tests {
             "[presence]\nsecure_away_seconds = 0",
             "[presence]\nenabled = true\nuser = \"\"",
         ] {
-            let e = Config::from_text(bad, "test")
-                .err()
-                .map(|e| format!("{:#}", e))
-                .unwrap_or_default();
-            assert!(
-                e.contains("refusing to start"),
-                "{:?} should refuse: {}",
-                bad,
-                e
-            );
+            assert_refuses_to_start(bad);
         }
         for good in [
             "",

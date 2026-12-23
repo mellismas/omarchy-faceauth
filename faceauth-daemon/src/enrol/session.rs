@@ -148,6 +148,18 @@ mod tests {
     /// this so they do not see each other's claim.
     static SESSION_STATICS: Mutex<()> = Mutex::new(());
 
+    /// A session holding the claim, as after the summon.
+    fn claimed() -> Session {
+        let sess = Session {
+            user: "c9-test".into(),
+            ended: false,
+        };
+        if let Ok(mut act) = ACTIVE.lock() {
+            *act = Some(("c9-test".into(), 65534));
+        }
+        sess
+    }
+
     /// C9: a claim released without an explicit end (an error after the
     /// summon) still clears the session, so the next enrolment is not
     /// "already running" and the watchers stop looping. A claim abandoned
@@ -155,23 +167,11 @@ mod tests {
     #[test]
     fn a_dropped_claim_releases_the_session() {
         let _serial = SESSION_STATICS.lock().unwrap_or_else(|e| e.into_inner());
-        let sess = Session {
-            user: "c9-test".into(),
-            ended: false,
-        };
-        if let Ok(mut act) = ACTIVE.lock() {
-            *act = Some(("c9-test".into(), 65534));
-        }
+        let sess = claimed();
         assert!(active_for("c9-test", 65534));
         drop(sess);
         assert!(!is_active(), "the drop ended the session");
-        let sess = Session {
-            user: "c9-test".into(),
-            ended: false,
-        };
-        if let Ok(mut act) = ACTIVE.lock() {
-            *act = Some(("c9-test".into(), 65534));
-        }
+        let sess = claimed();
         sess.abandon();
         assert!(!is_active(), "the abandoned claim is released");
     }
