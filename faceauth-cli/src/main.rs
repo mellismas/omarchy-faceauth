@@ -309,12 +309,17 @@ fn enroll_args(rest: &[&str]) -> Result<(PathBuf, String)> {
     } else if rest.contains(&"--look") {
         &["--look", "--seconds", "--count"]
     } else {
-        &["--start"]
+        &["--guided", "--start"]
     };
-    if let Some(other) = ["--look", "--poses", "--start", "--seconds", "--count"]
-        .iter()
-        .find(|o| rest.contains(o) && !own.contains(o))
-    {
+    let all = [
+        "--guided",
+        "--look",
+        "--poses",
+        "--start",
+        "--seconds",
+        "--count",
+    ];
+    if let Some(other) = all.iter().find(|o| rest.contains(o) && !own.contains(o)) {
         bail!("{} does not go with this form of enroll", other);
     }
     Ok(found)

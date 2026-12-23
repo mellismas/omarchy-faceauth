@@ -413,6 +413,8 @@ fn an_option_that_would_not_be_used_is_refused() {
         ),
         (&["enroll", "--terminal", "--count", "3"], form("--count")),
         (&["enroll", "--terminal", "--look"], form("--look")),
+        (&["enroll", "--guided", "--look"], form("--guided")),
+        (&["enroll", "--terminal", "--guided"], form("--guided")),
         (
             &["consent-answer", "--dismiss", "--passwordless", "15"],
             "give one answer, not --dismiss and --passwordless".to_string(),
