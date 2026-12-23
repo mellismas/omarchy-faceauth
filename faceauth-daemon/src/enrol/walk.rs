@@ -111,8 +111,16 @@ fn enrolled(store: &Store, user: &str, u: &UserTemplates, added: usize) -> Outco
 /// enrolment outcome; the window is summoned at the start and hidden at
 /// the end, whichever way the session ends.
 pub fn run(a: &mut Authenticator, user: &str, start: &Start) -> Outcome {
+    let Some(step) = Step::from_start(start.start_at.as_deref()) else {
+        return Outcome::Error {
+            message: format!(
+                "unknown start step {:?}",
+                start.start_at.as_deref().unwrap_or_default()
+            ),
+        };
+    };
     let mut session = None;
-    let outcome = match run_inner(a, user, start, &mut session) {
+    let outcome = match run_inner(a, user, start, step, &mut session) {
         Ok(o) => o,
         Err(e) => Outcome::Error {
             message: e.to_string(),
@@ -139,6 +147,7 @@ fn run_inner(
     a: &mut Authenticator,
     user: &str,
     start: &Start,
+    mut step: Step,
     session: &mut Option<Session>,
 ) -> Result<Outcome> {
     let uid = nix::unistd::User::from_name(user)
@@ -193,7 +202,6 @@ fn run_inner(
     }
     let device = cap.identity.clone();
     let t0 = Instant::now();
-    let mut step = Step::from_start(start.start_at.as_deref());
     // The person's centre: learned in the centre step from a still, level
     // look at the screen. Until then the stored level stands in.
     // The centre pose in degrees, learned in the centre step.

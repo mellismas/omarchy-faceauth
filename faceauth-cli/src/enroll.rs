@@ -2,7 +2,9 @@
 //! identity covers the poses a person uses at the machine rather than one
 //! frontal view. Also the note on how the saved templates rest.
 
-use anyhow::{anyhow, Result};
+use super::args::opt;
+use anyhow::{anyhow, bail, Result};
+use faceauth_daemon::auth::{Outcome, POSES, POSE_HINTS};
 use std::time::Duration;
 
 /// What the saved path says about how the templates rest.
@@ -14,6 +16,40 @@ pub(super) fn at_rest_note(path: &str) -> String {
     }
 }
 
+/// The looks `--poses` names, or none for all five. One that does not exist
+/// is refused: no round would read it.
+fn poses_arg(rest: &[&str]) -> Result<Vec<String>> {
+    let Some(list) = opt(rest, "--poses") else {
+        return Ok(Vec::new());
+    };
+    let named: Vec<&str> = list.split(',').map(str::trim).collect();
+    if let Some(unknown) = named.iter().find(|p| !POSES.contains(p)) {
+        bail!(
+            "unknown pose {:?}: --poses takes any of {}",
+            unknown,
+            POSES.join(", ")
+        );
+    }
+    Ok(named.into_iter().map(String::from).collect())
+}
+
+/// Whether the person wants another try at `pose`. With the input ended
+/// there is nobody to ask, which is an error.
+fn try_again(pose: &str) -> Result<bool> {
+    use std::io::Write as _;
+    print!("Press Enter to try {} again, or s to skip it: ", pose);
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line)? == 0 {
+        println!();
+        bail!(
+            "{} was not read, and the input has ended, so there is nobody to ask for another try",
+            pose
+        );
+    }
+    Ok(!line.trim().eq_ignore_ascii_case("s"))
+}
+
 /// Five short rounds, one per look, so the identity covers the range of
 /// poses a person uses at the machine rather than one frontal view. Each
 /// round keeps only frames in its pose; a round that reads nothing in its
@@ -22,9 +58,9 @@ pub(super) fn enroll_guided(
     socket: &std::path::Path,
     user: &str,
     label: &str,
-    only: &[String],
+    rest: &[&str],
 ) -> Result<()> {
-    use faceauth_daemon::auth::{Outcome, POSES, POSE_HINTS};
+    let only = poses_arg(rest)?;
     println!("Enrolling {} in {}. Each takes about five seconds; the camera reads only frames in the look it asked for.", user, if only.is_empty() { "five looks".to_string() } else { format!("these looks: {}", only.join(", ")) });
     let mut total = 0usize;
     for (pose, hint) in POSES.iter().zip(POSE_HINTS.iter()) {
@@ -48,12 +84,7 @@ pub(super) fn enroll_guided(
                 }
                 Outcome::Error { message } => {
                     println!("Not read: {}", message);
-                    print!("Press Enter to try {} again, or s to skip it: ", pose);
-                    use std::io::Write as _;
-                    std::io::stdout().flush()?;
-                    let mut line = String::new();
-                    std::io::stdin().read_line(&mut line)?;
-                    if line.trim().eq_ignore_ascii_case("s") {
+                    if !try_again(pose)? {
                         break;
                     }
                 }
