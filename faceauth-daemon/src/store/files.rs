@@ -186,20 +186,28 @@ impl Store {
         // it ignores.
         let text = std::str::from_utf8(json).with_context(not_a_set)?;
         let t: UserTemplates = serde_json::from_str(text).with_context(not_a_set)?;
+        // Enrolling sets a sealed set aside itself; one in the clear it keeps.
+        let way_out = if p.extension().is_some_and(|e| e == "cred") {
+            "re-enrol"
+        } else {
+            "move the file away before enrolling"
+        };
         if t.version != FORMAT_VERSION {
             bail!(
-                "{}: template format {} (this build reads {})",
+                "{}: template format {} (this build reads {}); {}",
                 p.display(),
                 t.version,
-                FORMAT_VERSION
+                FORMAT_VERSION,
+                way_out
             );
         }
         if t.user != user {
             bail!(
-                "{}: templates are for {:?}, not {:?}",
+                "{}: templates are for {:?}, not {:?}; {}",
                 p.display(),
                 t.user,
-                user
+                user,
+                way_out
             );
         }
         Ok(if self.uid_matches(&t, p) {

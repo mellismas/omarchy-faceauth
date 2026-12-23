@@ -106,8 +106,9 @@ fn daemon_checks(
                 format!("faceauthd {} answering on {}", version, socket.display()),
             );
             if let Some(e) = load_error {
-                // The store's own message may already say re-enrol.
-                let advice = if e.contains("re-enrol") {
+                // The store's own message may already say what to do.
+                let said = ["re-enrol", "before enrolling"];
+                let advice = if said.iter().any(|s| e.contains(s)) {
                     ""
                 } else {
                     "; re-enrol"
@@ -490,6 +491,11 @@ mod doctor_tests {
             vec![("daemon.running", "pass"), ("templates.user", "fail")],
             "an unreadable blob is not zero templates"
         );
+        // Enrolling refuses this one, so the store's way out stands alone.
+        let foreign =
+            "templates are for \"alice\", not \"mike\"; move the file away before enrolling";
+        let checks = daemon_checks(Ok(pong(0, Some(foreign))), "mike", socket, live);
+        assert!(checks[1].detail.ends_with(foreign), "{}", checks[1].detail);
         assert_eq!(
             ids(&daemon_checks(
                 Err(DaemonErr::PermissionDenied),

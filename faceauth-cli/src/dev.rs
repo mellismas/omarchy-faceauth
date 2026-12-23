@@ -114,9 +114,9 @@ fn run(argv: &[&str]) -> Result<()> {
             let socket =
                 PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
             let user = user_arg(rest)?;
-            let seconds = seconds_arg(rest, 20.0)?;
-            let threshold: f32 = number_arg(rest, "--threshold", 0.70, "a number")?;
-            println!("Pose sweep for {}: {} s. Follow the cues; move slowly and keep your eyes on the screen.", user, seconds as u32);
+            let seconds = faceauth_daemon::server::sweep_seconds(seconds_arg(rest, 20.0)?);
+            let threshold = threshold_arg(rest)?;
+            println!("Pose sweep for {}: {} s. Follow the cues; move slowly and keep your eyes on the screen.", user, seconds);
             // Cues on a timer while the daemon records: five equal phases.
             let cues = [
                 "Face the camera",
@@ -251,7 +251,7 @@ fn run(argv: &[&str]) -> Result<()> {
                 PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
             let user = user_arg(rest)?;
             let rounds: usize = number_arg(rest, "--rounds", 8, "a whole number")?;
-            let seconds = seconds_arg(rest, 3.0)?;
+            let seconds = faceauth_daemon::server::sweep_seconds(seconds_arg(rest, 3.0)?);
             println!("Pose readout for {}: {} rounds of {} s. Turn is yaw (negative left), pitch is nose_pitch (higher is chin down). Move and watch.", user, rounds, seconds);
             println!(
                 "{:>5} {:>7} {:>7} {:>7} {:>7} {:>7} {:>6}",
@@ -302,6 +302,19 @@ fn run(argv: &[&str]) -> Result<()> {
         ["verify", rest @ ..] => verify(rest),
         _ => bail!("{}", NOT_A_DEV_COMMAND),
     }
+}
+
+/// `--threshold` for `sweep`, or its default. A score is a cosine, so no
+/// frame could pass, or fail, one outside -1 to 1.
+fn threshold_arg(rest: &[&str]) -> Result<f32> {
+    let Some(given) = opt(rest, "--threshold") else {
+        return Ok(0.70);
+    };
+    given
+        .parse()
+        .ok()
+        .filter(|t| (-1.0..=1.0).contains(t))
+        .ok_or_else(|| anyhow!("--threshold takes a number from -1 to 1, not {:?}", given))
 }
 
 /// The mean, lowest and highest score of a sweep's bin, and the percentage

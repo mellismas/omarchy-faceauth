@@ -660,10 +660,13 @@ mod tests {
 
         // A good set that is not this account's, or not this format, stays.
         std::fs::copy(&plain, store.path_for("bob").unwrap()).unwrap();
-        assert!(store.open_for_enrolment("bob").is_err(), "alice's set");
+        let refused = |user| store.open_for_enrolment(user).unwrap_err().to_string();
+        let e = refused("bob");
+        assert!(e.ends_with("move the file away before enrolling"), "{}", e);
         set.version += 1;
         std::fs::write(&plain, serde_json::to_vec(&set).unwrap()).unwrap();
-        assert!(store.open_for_enrolment("alice").is_err(), "a later format");
+        let e = refused("alice");
+        assert!(e.contains("format 2") && e.ends_with("move the file away before enrolling"));
 
         // The same when the sealed set beside it does not open either.
         let mut store = Store::open_with_probe(&dir, Sealing::Tpm, || Sealing::Tpm).unwrap();
@@ -677,6 +680,24 @@ mod tests {
         assert!(store.open_for_enrolment("alice").is_err(), "not read");
         assert!(store.open_for_enrolment("../alice").is_err(), "no name");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The same set sealed is set aside by the enrolment itself, so its error
+    /// asks for nothing else.
+    #[test]
+    fn a_sealed_set_that_is_not_for_this_store_only_needs_an_enrolment() {
+        for (name, user, version) in [("sealed-later", "alice", 2), ("sealed-foreign", "bob", 1)] {
+            let (dir, mut store, sealed) = alice_sealed(name, || Sealing::Tpm);
+            store.creds_bin = script(&dir, "creds-echo.sh", "cat");
+            let mut set = UserTemplates::new(user, 1000, "glintr100");
+            set.version = version;
+            std::fs::write(&sealed, serde_json::to_vec(&set).unwrap()).unwrap();
+            let e = store.load("alice").unwrap_err().to_string();
+            assert!(e.ends_with("; re-enrol"), "{}", e);
+            assert!(store.open_for_enrolment("alice").unwrap().is_none());
+            assert!(!sealed.exists(), "set aside");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// The fault can pass between the failed open and the test value, so the

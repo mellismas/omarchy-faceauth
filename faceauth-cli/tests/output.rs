@@ -62,13 +62,17 @@ impl Drop for Scratch {
 }
 
 fn faceauth<A: AsRef<OsStr>>(args: &[A]) -> Run {
+    faceauth_from(args, Stdio::null())
+}
+
+fn faceauth_from<A: AsRef<OsStr>>(args: &[A], stdin: Stdio) -> Run {
     let out = Command::new(env!("CARGO_BIN_EXE_faceauth"))
         .args(args)
         .env_remove("RUST_LOG")
         .env_remove("RUST_BACKTRACE")
         .env_remove("RUST_LIB_BACKTRACE")
         .env_remove("FACEAUTH_MODELS")
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .output()
         .unwrap();
     Run {
@@ -81,6 +85,11 @@ fn faceauth<A: AsRef<OsStr>>(args: &[A]) -> Run {
 /// Run `args --user mike --socket S` with a daemon behind S that answers
 /// `reply`, and return the request it was sent beside the run.
 fn asked(args: &[&str], reply: Value) -> (Value, Run) {
+    asked_from(args, reply, Stdio::null())
+}
+
+/// `asked`, with `stdin` as the command's input.
+fn asked_from(args: &[&str], reply: Value, stdin: Stdio) -> (Value, Run) {
     let dir = Scratch::new();
     let socket = dir.0.join("s");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -96,7 +105,7 @@ fn asked(args: &[&str], reply: Value) -> (Value, Run) {
     });
     let mut all = args.to_vec();
     all.extend(["--user", "mike", "--socket", socket.to_str().unwrap()]);
-    let run = faceauth(&all);
+    let run = faceauth_from(&all, stdin);
     let request = rx.try_recv().expect("the command asked the daemon");
     (serde_json::from_str(&request).unwrap(), run)
 }
@@ -146,6 +155,11 @@ fn the_one_look_enrolment_reports_what_it_saved_or_the_whole_answer() {
         json!({ "user": "mike", "enroll": "enrol", "seconds": 2.0, "count": 3, "enroll_pose": null })
     );
     run.is(0, &format!("{}{}", cue, saved("/t/mike.json", PLAIN)), "");
+
+    // The longest look the service allows, too.
+    let long = ["enroll", "--look", "--seconds", "60", "--count", "3"];
+    let (_, run) = asked(&long, enrolled("/t/mike.json"));
+    assert!(run.stdout.contains("for up to 20 s.\n"), "{}", run.stdout);
 
     // Unlike the walk-through, a refusal here is the daemon's JSON too.
     let (_, run) = asked(&args, json!({ "result": "error", "message": "busy" }));
@@ -454,8 +468,10 @@ fn a_value_enroll_cannot_use_is_refused() {
     {
         let rounds = "--rounds takes a whole number, not \"few\"";
         refused(&["pose", "--rounds", "few"], rounds);
-        let threshold = "--threshold takes a number, not \"high\"";
-        refused(&["sweep", "--threshold", "high"], threshold);
+        for value in ["high", "NaN", "1e100", "1.5"] {
+            let error = format!("--threshold takes a number from -1 to 1, not {:?}", value);
+            refused(&["sweep", "--threshold", value], &error);
+        }
         let seconds = "--seconds takes a whole number of seconds, not \"ten\"";
         let dir = concat!(env!("CARGO_TARGET_TMPDIR"), "/number-errors");
         for tool in [
@@ -497,6 +513,26 @@ fn the_terminal_enrolment_stops_when_its_input_has_ended() {
     assert_eq!(
         run.stderr,
         "Error: up was not read, and the input has ended, so there is nobody to ask for another try\n"
+    );
+    assert_eq!(run.code, Some(1));
+}
+
+/// Skipping every look used to end with "Saved: 0 templates in all" and
+/// success, whatever was saved before.
+#[test]
+fn the_terminal_enrolment_fails_when_every_look_is_skipped() {
+    let dir = Scratch::new();
+    let input = dir.0.join("input");
+    std::fs::write(&input, "s\n").unwrap();
+    let (_, run) = asked_from(
+        &["enroll", "--terminal", "--poses", "up"],
+        json!({ "result": "error", "message": "no face" }),
+        std::fs::File::open(&input).unwrap().into(),
+    );
+    assert!(!run.stdout.contains("Saved"), "{}", run.stdout);
+    assert_eq!(
+        run.stderr,
+        "Error: no look was read, so nothing was saved\n"
     );
     assert_eq!(run.code, Some(1));
 }
@@ -556,8 +592,10 @@ fn the_sweep_prints_a_table_per_angle() {
             frame(0.75, -0.3, 0.7, -11.0),
         ] }),
     );
-    assert_eq!(request, json!({ "user": "mike", "sweep_seconds": 0.0 }));
+    assert_eq!(request, json!({ "user": "mike", "sweep_seconds": 3.0 }));
     assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""));
+    // The service sweeps for 3 to 60 s, whatever was asked for.
+    assert!(run.stdout.contains("for mike: 3 s."), "{}", run.stdout);
     // The cues come from a thread of their own, at any point in between.
     let lines: Vec<&str> = run
         .stdout

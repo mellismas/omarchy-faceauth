@@ -121,6 +121,12 @@ pub fn look_seconds(asked: f32) -> f32 {
     asked.clamp(4.0, 20.0)
 }
 
+/// How long a pose sweep takes, whatever was asked for.
+#[cfg(feature = "dev-tools")]
+pub fn sweep_seconds(asked: f32) -> f32 {
+    asked.clamp(3.0, 60.0)
+}
+
 pub(super) fn handle(
     mut stream: UnixStream,
     auth: &Mutex<Authenticator>,
@@ -561,7 +567,7 @@ pub(super) fn handle(
         return reply(&mut stream, &outcome);
     }
     #[cfg(feature = "dev-tools")]
-    if let Some(seconds) = req.sweep_seconds {
+    if let Some(seconds) = req.sweep_seconds.map(sweep_seconds) {
         // Scores per frame: root only, like every other reply that carries them.
         if cred.uid() != 0 {
             log::warn!(
