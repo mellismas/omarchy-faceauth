@@ -92,7 +92,7 @@ fn not_opened(e: anyhow::Error, sealed: &Path) -> anyhow::Error {
         "this machine cannot open it; re-enrol"
     } else {
         // Enrolling would fail too, and keeps the set.
-        "the TPM could not be reached; try again later"
+        "the TPM cannot open it right now; try again later"
     };
     e.context(format!("unseal {}: {}", sealed.display(), why))
 }
@@ -577,7 +577,9 @@ impl Store {
         let opened = match self.load_or_start_over(user) {
             Err(e) if self.is_sealed(user) && is_definitive(&e) => {
                 if let Sealing::Plain(why) = (self.probe)() {
-                    bail!("templates for {} are kept, because this machine cannot open a freshly sealed test value either ({}); try again later: {}", user, why, e.root_cause());
+                    // Only logged: it may say to re-enrol, which just failed.
+                    log::warn!("enrolment for {}: {:#}", user, e);
+                    bail!("templates for {} are kept, because this machine cannot open a freshly sealed test value either ({}); try again later", user, why);
                 }
                 self.load(user)
             }

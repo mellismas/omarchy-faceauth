@@ -106,7 +106,7 @@ fn daemon_checks(
                 format!("faceauthd {} answering on {}", version, socket.display()),
             );
             if let Some(e) = load_error {
-                // The store's own message says what to do.
+                // The store's own message says what to do, when it knows.
                 push(
                     "templates.user",
                     "fail",
@@ -486,7 +486,7 @@ mod doctor_tests {
             "an unreadable blob is not zero templates"
         );
         // Enrolling again is not always the way out, so the store's stands alone.
-        let away = "unseal /x/mike.cred: the TPM could not be reached; try again later";
+        let away = "unseal /x/mike.cred: the TPM cannot open it right now; try again later";
         let checks = daemon_checks(Ok(pong(0, Some(away))), "mike", socket, live);
         assert!(checks[1].detail.ends_with(away), "{}", checks[1].detail);
         assert_eq!(

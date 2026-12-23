@@ -136,8 +136,10 @@ pub fn classify_creds_failure(code: Option<i32>, stderr: &str) -> UnsealFailure 
         _ => {}
     }
     let s = stderr.to_ascii_lowercase();
-    const PASSING: [&str; 12] = [
+    const PASSING: [&str; 17] = [
         "timed out",
+        "timer expired",
+        "broken pipe",
         "connect",
         "temporarily unavailable",
         "no such file",
@@ -149,6 +151,10 @@ pub fn classify_creds_failure(code: Option<i32>, stderr: &str) -> UnsealFailure 
         "out of memory",
         "permission denied",
         "not supported",
+        // A TPM locked after too many failed tries. It passes by itself.
+        "no locks available",
+        "lockout mode",
+        "lock-out mode",
     ];
     if PASSING.iter().any(|m| s.contains(m)) {
         UnsealFailure::Transient
@@ -285,6 +291,16 @@ mod tests {
             ),
             UnsealFailure::Transient
         );
+        for passing in [
+            "Failed to unseal secret using TPM2: Timer expired",
+            "Failed to unseal secret using TPM2: Broken pipe",
+            "Failed to unseal secret using TPM2: No locks available",
+            "The TPM is in dictionary lockout mode, cannot operate.",
+            "TPM is in dictionary attack lock-out mode.",
+        ] {
+            let kind = classify_creds_failure(Some(1), passing);
+            assert_eq!(kind, UnsealFailure::Transient, "{}", passing);
+        }
         let transient = anyhow::anyhow!("systemd-creds decrypt: exit status: 1 busy")
             .context(UnsealFailure::Transient)
             .context("unseal /x/alice.cred");
@@ -499,6 +515,16 @@ mod tests {
         assert!(store.open_for_enrolment("alice").is_err());
         assert!(sealed.exists(), "an unreachable TPM keeps the blob");
 
+        let locked = "Failed to unseal secret using TPM2: No locks available";
+        store.creds_bin = fake_creds(&dir, "creds-locked.sh", 1, locked);
+        for e in [
+            store.load("alice").unwrap_err(),
+            store.open_for_enrolment("alice").unwrap_err(),
+        ] {
+            assert!(e.to_string().ends_with("; try again later"), "{}", e);
+        }
+        assert!(sealed.exists(), "a locked TPM keeps the blob");
+
         store.creds_bin = fake_creds(
             &dir,
             "creds-bad.sh",
@@ -611,20 +637,29 @@ mod tests {
     }
 
     /// The tool's words alone are not enough: when the TPM fails on a test
-    /// value too, the fault is the TPM's and the sealed set stays.
+    /// value too, the fault is the TPM's and the sealed set stays. The way out
+    /// is to wait, whatever was wrong with the set.
     #[test]
     fn enrolment_keeps_a_sealed_set_while_the_tpm_fails_on_a_test_value_too() {
         let (dir, mut store, sealed) = alice_sealed("openenrol-lockout", || {
-            Sealing::Plain("TPM probe failed".into())
+            Sealing::Plain("TPM probe failed: No locks available".into())
         });
-        let said = "Failed to unseal secret using TPM2: No locks available";
-        store.creds_bin = fake_creds(&dir, "creds-lockout.sh", 1, said);
-        let opened = store.open_for_enrolment("alice");
-        assert!(sealed.exists(), "a locked-out TPM keeps the blob");
-        let e = format!("{:#}", opened.unwrap_err());
-        assert!(e.contains("templates for alice are kept"), "{}", e);
-        assert!(e.contains(said), "{}", e);
-        assert!(!e.contains("re-enrol"), "that is what just failed: {}", e);
+        let mut later = UserTemplates::new("alice", 1000, "glintr100");
+        later.version = 2;
+        std::fs::write(&sealed, serde_json::to_vec(&later).unwrap()).unwrap();
+        let said = "Failed to unseal secret using TPM2: State not recoverable";
+        for creds in [
+            fake_creds(&dir, "creds-lockout.sh", 1, said),
+            script(&dir, "creds-echo.sh", "cat"),
+        ] {
+            store.creds_bin = creds;
+            let opened = store.open_for_enrolment("alice");
+            assert!(sealed.exists(), "a locked-out TPM keeps the blob");
+            let e = format!("{:#}", opened.unwrap_err());
+            assert!(e.contains("templates for alice are kept"), "{}", e);
+            assert!(e.contains("No locks available"), "{}", e);
+            assert!(e.ends_with("; try again later"), "{}", e);
+        }
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -714,7 +749,7 @@ mod tests {
         store.creds_bin = script(
             &dir,
             "creds-again.sh",
-            "cat >/dev/null\ncd \"${0%/*}\" || exit 1\n[ -e tried ] && exec cat set\n: > tried\necho 'No locks available' >&2\nexit 1",
+            "cat >/dev/null\ncd \"${0%/*}\" || exit 1\n[ -e tried ] && exec cat set\n: > tried\necho 'State not recoverable' >&2\nexit 1",
         );
         let opened = store.open_for_enrolment("alice").unwrap();
         assert_eq!(opened.expect("the set opens").user, "alice");
