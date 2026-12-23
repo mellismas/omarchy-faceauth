@@ -36,8 +36,8 @@ impl Window {
 
 /// The raw-frame window under a face box given in oriented coordinates:
 /// the orientation (transpose, flip x, flip y) is undone on the box's two
-/// corners and the result normalised to a non-empty rectangle inside the
-/// raw frame of `raw_w` x `raw_h`.
+/// corners and the result cut to the raw frame of `raw_w` x `raw_h`. It is
+/// at least a pixel each way, unless the box starts past the frame's edge.
 pub fn metering_window(
     bbox: [f32; 4],
     raw_w: usize,
