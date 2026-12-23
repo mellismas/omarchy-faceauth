@@ -666,6 +666,23 @@ trait Request {
     fn wait(&mut self, need_away: bool) -> Option<Round>;
 }
 
+const NOT_RECOGNISED: &str = "Face not recognised. Look at the camera, or type your password.";
+
+/// Charge a face that failed, and ask again unless that started a hold,
+/// which the loop top shows.
+fn failed(request: &mut dyn Request, message: &str) -> Next {
+    if request.charge() {
+        return Next::Again;
+    }
+    ask_again(request, message)
+}
+
+/// Ask for the face again and wait for it.
+fn ask_again(request: &mut dyn Request, message: &str) -> Next {
+    request.show(message);
+    request.wait(false).map_or(Next::Again, Next::End)
+}
+
 /// The round, when the scan ended it. `can_leave` says an away clock is
 /// running, so a scan that found nobody means the user left.
 fn ended(g: &Option<Gesture>, o: &Outcome, can_leave: bool, elapsed_ms: u64) -> Option<Round> {
@@ -712,12 +729,10 @@ fn after_scan(
         // round again.
         (Some(Gesture::ConfirmUnclear), _) => {
             log::info!("consent: the confirm saw no strobe signal; asking for the face again");
-            request
-                .show("Could not confirm. Face the camera and nod again, or type your password.");
-            if let Some(r) = request.wait(false) {
-                return Next::End(r);
-            }
-            Next::Again
+            ask_again(
+                request,
+                "Could not confirm. Face the camera and nod again, or type your password.",
+            )
         }
         // The confirm refused: the thing that nodded is not a live
         // enrolled face. A failure, charged like a refused scan.
@@ -738,21 +753,10 @@ fn after_scan(
             request.show_waiting(
                 "No nod seen. Press Ready to nod and look at the camera, or type your password.",
             );
-            if let Some(r) = request.wait(true) {
-                return Next::End(r);
-            }
-            Next::Again
+            request.wait(true).map_or(Next::Again, Next::End)
         }
-        (None, Outcome::NoMatch { .. }) | (None, Outcome::NoFace { .. }) => {
-            if matches!(o, Outcome::NoMatch { .. }) && request.charge() {
-                return Next::Again; // the loop top shows the hold
-            }
-            request.show("Face not recognised. Look at the camera, or type your password.");
-            if let Some(r) = request.wait(false) {
-                return Next::End(r);
-            }
-            Next::Again
-        }
+        (None, Outcome::NoMatch { .. }) => failed(request, NOT_RECOGNISED),
+        (None, Outcome::NoFace { .. }) => ask_again(request, NOT_RECOGNISED),
         // A liveness refusal is a verdict for a plain attempt, but the
         // window is waiting for the user: it keeps waiting (nothing is
         // approved by it), and the log keeps the refusal.
@@ -761,14 +765,10 @@ fn after_scan(
                 "consent: scan refused ({}); the window keeps waiting",
                 reason
             );
-            if request.charge() {
-                return Next::Again; // the loop top shows the hold
-            }
-            request.show("Not accepted. Look straight at the camera, or type your password.");
-            if let Some(r) = request.wait(false) {
-                return Next::End(r);
-            }
-            Next::Again
+            failed(
+                request,
+                "Not accepted. Look straight at the camera, or type your password.",
+            )
         }
         _ => Next::Finish(g, o),
     }
