@@ -1,0 +1,307 @@
+//! What `faceauth` prints, and the status it exits with, from the built
+//! binary against a daemon stand-in: a socket that answers one request.
+//! Nothing here opens a camera, and nothing here gets as far as restarting
+//! the service: no config it writes has the walk-away lock on.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    #[track_caller]
+    fn is(&self, code: i32, stdout: &str, stderr: &str) {
+        assert_eq!(self.stdout, stdout);
+        assert_eq!(self.stderr, stderr);
+        assert_eq!(self.code, Some(code));
+    }
+}
+
+/// A directory of this test's own, removed when it is dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Scratch {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "faceauth-cli-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    fn config(&self, text: &str) -> PathBuf {
+        let path = self.0.join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn faceauth(args: &[&str]) -> Run {
+    let out = Command::new(env!("CARGO_BIN_EXE_faceauth"))
+        .args(args)
+        .env_remove("RUST_LOG")
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LIB_BACKTRACE")
+        .env_remove("FACEAUTH_MODELS")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    Run {
+        code: out.status.code(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+    }
+}
+
+/// Run `args --user mike --socket S` with a daemon behind S that answers
+/// `reply`, and return the request it was sent beside the run.
+fn asked(args: &[&str], reply: Value) -> (Value, Run) {
+    let dir = Scratch::new();
+    let socket = dir.0.join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        tx.send(line).unwrap();
+        writeln!(stream, "{}", reply).unwrap();
+    });
+    let mut all = args.to_vec();
+    all.extend(["--user", "mike", "--socket", socket.to_str().unwrap()]);
+    let run = faceauth(&all);
+    let request = rx.try_recv().expect("the command asked the daemon");
+    (serde_json::from_str(&request).unwrap(), run)
+}
+
+const SEALED: &str = "Templates are sealed to this machine's TPM, root-only: a copy is useless anywhere else, and only root can open one here.";
+const PLAIN: &str = "Note: templates are plaintext at rest (root 0600): the daemon could not seal them (its log says why).";
+
+fn enrolled(path: &str) -> Value {
+    json!({ "result": "enrolled", "added": 5, "total": 12, "consistency_min": 0.7123, "consistency_mean": 0.8456, "path": path })
+}
+
+fn saved(path: &str, rest: &str) -> String {
+    format!(
+        "Saved 12 templates (5 new) to {}\nTemplate self-consistency (pairwise cosine): min 0.712 mean 0.846\n{}\n",
+        path, rest
+    )
+}
+
+#[test]
+fn the_walk_through_enrolment_reports_what_it_saved_or_why_not() {
+    let cue = "Enrolling mike: follow the window on your screen. This terminal waits for it.\n";
+    let (request, run) = asked(&["enroll"], enrolled("/t/mike.cred"));
+    assert_eq!(
+        request,
+        json!({ "user": "mike", "enrol_session": { "label": "enrol", "start_at": null } })
+    );
+    run.is(0, &format!("{}{}", cue, saved("/t/mike.cred", SEALED)), "");
+
+    // A refusal is told in the daemon's words, any other answer whole.
+    let (_, run) = asked(&["enroll"], json!({ "result": "error", "message": "busy" }));
+    run.is(1, cue, "Error: enrolment failed: busy\n");
+    let (_, run) = asked(&["enroll"], json!({ "result": "no_face", "elapsed_ms": 5 }));
+    run.is(
+        1,
+        cue,
+        "Error: enrolment failed: {\"result\":\"no_face\",\"elapsed_ms\":5}\n",
+    );
+}
+
+#[test]
+fn the_one_look_enrolment_reports_what_it_saved_or_the_whole_answer() {
+    let args = ["enroll", "--look", "--seconds", "2", "--count", "3"];
+    let cue = "Enrolling mike: look at the camera and move your head a little over the next 2 s.\n";
+    let (request, run) = asked(&args, enrolled("/t/mike.json"));
+    assert_eq!(
+        request,
+        json!({ "user": "mike", "enroll": "enrol", "seconds": 2.0, "count": 3, "enroll_pose": null })
+    );
+    run.is(0, &format!("{}{}", cue, saved("/t/mike.json", PLAIN)), "");
+
+    // Unlike the walk-through, a refusal here is the daemon's JSON too.
+    let (_, run) = asked(&args, json!({ "result": "error", "message": "busy" }));
+    run.is(
+        1,
+        cue,
+        "Error: enrolment failed: {\"result\":\"error\",\"message\":\"busy\"}\n",
+    );
+}
+
+/// The commands that take only `--socket` and `--user`.
+#[test]
+fn the_scripted_commands_send_one_request_and_print_the_answer() {
+    let (request, run) = asked(&["templates", "delete"], json!({ "result": "deleted" }));
+    assert_eq!(request, json!({ "user": "mike", "delete_templates": true }));
+    run.is(0, "{\"result\":\"deleted\"}\n", "");
+
+    let (request, run) = asked(
+        &["enrol-control", "redo"],
+        json!({ "result": "error", "message": "no session" }),
+    );
+    assert_eq!(request, json!({ "user": "mike", "enrol_control": "redo" }));
+    run.is(2, "", "{\"result\":\"error\",\"message\":\"no session\"}\n");
+
+    let (request, run) = asked(&["probe"], json!({ "result": "no_face", "elapsed_ms": 5 }));
+    assert_eq!(request, json!({ "user": "mike", "probe": true }));
+    run.is(1, "", "{\"result\":\"no_face\",\"elapsed_ms\":5}\n");
+
+    let (request, run) = asked(
+        &["presence"],
+        json!({ "result": "presence_mode", "mode": "default", "watching": false }),
+    );
+    assert_eq!(request, json!({ "user": "mike", "presence_mode": "query" }));
+    run.is(
+        0,
+        "{\"result\":\"presence_mode\",\"mode\":\"default\",\"watching\":false}\n",
+        "",
+    );
+}
+
+#[test]
+fn the_scripted_commands_refuse_bad_arguments_before_they_ask() {
+    let dir = Scratch::new();
+    let socket = dir.0.join("nobody");
+    let socket = socket.to_str().unwrap();
+    for command in [
+        &["templates", "delete"][..],
+        &["enrol-control", "redo"],
+        &["probe"],
+        &["presence"],
+    ] {
+        let with = |more: &[&str]| {
+            let mut args = command.to_vec();
+            args.extend(["--socket", socket]);
+            args.extend(more);
+            faceauth(&args)
+        };
+        with(&["--user", "mike", "--usr"]).is(1, "", "Error: unknown flag --usr\n");
+        // The unknown flag is told first.
+        with(&["--usr", "--user"]).is(1, "", "Error: unknown flag --usr\n");
+        with(&["--user"]).is(1, "", "Error: --user needs a value\n");
+        with(&["--user", "mike"]).is(
+            1,
+            "",
+            &format!(
+                "Error: connect {}\n\nCaused by:\n    No such file or directory (os error 2)\n",
+                socket
+            ),
+        );
+    }
+}
+
+fn save_times(command: &str, path: &Path, times: &[&str]) -> Run {
+    let mut args = vec!["presence", command, "--config", path.to_str().unwrap()];
+    args.extend(times);
+    faceauth(&args)
+}
+
+const OFF: &str = "# kept\n[presence]\nenabled = false\nuser = \"mike\"\n";
+
+/// Command, its arguments, the lines they add, its name in the messages,
+/// and what it says when it is given no time.
+const TIMES: [(&str, [&str; 4], &str, &str, &str); 2] = [
+    (
+        "obscured-lock",
+        ["--default", "5", "--secure", "3"],
+        "obscured_face_lock = 5\nsecure_obscured_face_lock = 3\n",
+        "obscured face lock time",
+        "Error: give --default never|MINUTES, --secure MINUTES, or both\n",
+    ),
+    (
+        "away-time",
+        ["--default", "never", "--secure", "30"],
+        "away_seconds = \"never\"\nsecure_away_seconds = 30.0\n",
+        "away time",
+        "Error: give --default never|SECONDS, --secure SECONDS, or both\n",
+    ),
+];
+
+#[test]
+fn a_lock_time_is_saved_and_the_walk_away_lock_stays_off() {
+    for (command, times, added, name, _) in TIMES {
+        let dir = Scratch::new();
+        let said = format!("{} saved; the walk-away lock stays off\n", name);
+        let path = dir.config(OFF);
+        save_times(command, &path, &times).is(0, &said, "");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, format!("{}{}", OFF, added));
+
+        // No config yet: it starts empty, and empty is off.
+        let path = dir.0.join("new.toml");
+        save_times(command, &path, &times).is(0, &said, "");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, format!("[presence]\n{}", added));
+    }
+}
+
+#[test]
+fn a_lock_time_that_cannot_be_saved_is_an_error_and_changes_nothing() {
+    for (command, times, _, _, no_time) in TIMES {
+        let dir = Scratch::new();
+        let shown = dir.0.display().to_string();
+        // The times are checked before the config is read.
+        save_times(command, &dir.0, &[]).is(1, "", no_time);
+        save_times(command, &dir.0, &times).is(
+            1,
+            "",
+            &format!(
+                "Error: read {}\n\nCaused by:\n    Is a directory (os error 21)\n",
+                shown
+            ),
+        );
+        save_times(command, Path::new("/proc/faceauth-absent/config.toml"), &times).is(
+            1,
+            "",
+            "Error: write /proc/faceauth-absent/config.toml (run as root)\n\nCaused by:\n    No such file or directory (os error 2)\n",
+        );
+        let path = dir.config("[presence\n");
+        let run = save_times(command, &path, &times);
+        assert_eq!((run.code, run.stdout.as_str()), (Some(1), ""));
+        let refused = format!(
+            "Error: the change would leave {} unusable by the daemon; nothing was written\n",
+            path.display()
+        );
+        assert!(run.stderr.starts_with(&refused), "{}", run.stderr);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[presence\n");
+    }
+}
+
+/// `presence on|off` restarts the service once it has written the config,
+/// so only the failures before that are run here.
+#[test]
+fn the_watch_is_not_switched_in_a_config_that_cannot_be_read_or_written() {
+    let dir = Scratch::new();
+    let shown = dir.0.to_str().unwrap();
+    for (config, error) in [
+        (shown, format!("read {}\n\nCaused by:\n    Is a directory (os error 21)", shown)),
+        (
+            "/proc/faceauth-absent/config.toml",
+            "write /proc/faceauth-absent/config.toml (run as root)\n\nCaused by:\n    No such file or directory (os error 2)".to_string(),
+        ),
+    ] {
+        let args = ["presence", "off", "--user", "mike", "--config", config];
+        faceauth(&args).is(1, "", &format!("Error: {}\n", error));
+    }
+}
