@@ -76,6 +76,19 @@ pub(crate) fn after_gate(gate_ran: bool, verdict: Option<bool>, strict: bool) ->
     }
 }
 
+/// A face was found but its identity could not be checked: the look
+/// confirms nobody and accuses nobody.
+fn unchecked(attentive: bool, img: Grey, bbox: [f32; 4]) -> Observation {
+    Observation {
+        face: true,
+        attentive,
+        identity: None,
+        near_miss: false,
+        frame: Some(img),
+        bbox: Some(bbox),
+    }
+}
+
 /// One short look: open the camera, LEDs on, a few frames, detect, maybe
 /// identify, close. With `strict` (the secure mode) a face the gate read
 /// no signal from comes back unchecked (`identity: None`) rather than
@@ -273,17 +286,7 @@ fn look(
             AfterGate::Unconfirmed => {
                 log::info!("presence: the gate read no signal; the look confirms nobody");
                 cap.stop()?;
-                return Ok((
-                    Observation {
-                        face: true,
-                        attentive,
-                        identity: None,
-                        near_miss: false,
-                        frame: Some(img),
-                        bbox: Some(face.bbox),
-                    },
-                    unscored("not asked"),
-                ));
+                return Ok((unchecked(attentive, img, face.bbox), unscored("not asked")));
             }
         }
         let crop = faceauth_engine::align::align_112(&img, &face.landmarks);
@@ -312,17 +315,7 @@ fn look(
                     );
                 }
                 cap.stop()?;
-                return Ok((
-                    Observation {
-                        face: true,
-                        attentive,
-                        identity: None,
-                        near_miss: false,
-                        frame: Some(img),
-                        bbox: Some(face.bbox),
-                    },
-                    unscored("not asked"),
-                ));
+                return Ok((unchecked(attentive, img, face.bbox), unscored("not asked")));
             }
         };
         if score < a.cfg.accept_threshold {
@@ -511,6 +504,25 @@ pub const NEAR_MISS_SLACK: f32 = 0.25;
 #[cfg(test)]
 mod watch_tests {
     use super::*;
+
+    /// A look that could not check the face carries no verdict either way,
+    /// and keeps the attention, the frame and the box it saw.
+    #[test]
+    fn an_unchecked_look_carries_no_verdict() {
+        for attentive in [true, false] {
+            let mut img = Grey::new(2, 1);
+            img.data = vec![7, 9];
+            let o = unchecked(attentive, img, [1.0, 2.0, 3.0, 4.0]);
+            assert!(o.face);
+            assert_eq!(o.attentive, attentive);
+            assert_eq!(o.identity, None);
+            assert!(!o.near_miss);
+            let frame = o.frame.expect("the frame is kept");
+            assert_eq!((frame.width, frame.height), (2, 1));
+            assert_eq!(frame.data, vec![7, 9]);
+            assert_eq!(o.bbox, Some([1.0, 2.0, 3.0, 4.0]));
+        }
+    }
 
     /// The secure mode does not accept identity from the embedding alone:
     /// a gate that ran and read no signal ends the look unchecked there,

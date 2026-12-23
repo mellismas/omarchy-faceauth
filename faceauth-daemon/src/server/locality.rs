@@ -159,31 +159,40 @@ impl ProcView for LiveProcs {
             "-p",
             "Class",
         ])?;
-        let get = |k: &str| {
-            out.lines()
-                .find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('=')))
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        };
-        Ok((
-            get("User").parse().ok(),
-            get("Remote") != "no",
-            get("Seat"),
-            get("Class"),
-        ))
+        Ok(session_from(&out))
     }
     fn session_kind(&self, id: &str) -> Result<(String, bool)> {
         let out = loginctl(&["show-session", id, "-p", "Type", "-p", "Active"])?;
-        let get = |k: &str| {
-            out.lines()
-                .find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('=')))
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        };
-        Ok((get("Type"), get("Active") == "yes"))
+        Ok(session_kind_from(&out))
     }
+}
+
+/// The value of `key` in `loginctl`'s `Key=value` lines, trimmed. The first
+/// line for the key wins; a key that is not there reads as empty.
+fn property(out: &str, key: &str) -> String {
+    out.lines()
+        .find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// `ProcView::session`'s answer from what `loginctl` printed. It fails
+/// closed: a session is remote unless logind says `Remote=no`, and a `User`
+/// that is missing or not a number is nobody's.
+fn session_from(out: &str) -> (Option<u32>, bool, String, String) {
+    (
+        property(out, "User").parse().ok(),
+        property(out, "Remote") != "no",
+        property(out, "Seat"),
+        property(out, "Class"),
+    )
+}
+
+/// `ProcView::session_kind`'s answer from what `loginctl` printed: active
+/// only when logind says `Active=yes`.
+fn session_kind_from(out: &str) -> (String, bool) {
+    (property(out, "Type"), property(out, "Active") == "yes")
 }
 
 fn locality_inner(v: &dyn ProcView, pid: i32, target_user: &str) -> Result<Locality> {
@@ -494,6 +503,59 @@ mod locality_tests {
             session_id_from_cgroup("0::/user.slice/user-1000.slice/session-3.scope\n"),
             Some("3".into())
         );
+    }
+
+    /// `loginctl`'s `Key=value` lines are read by the whole key, and the
+    /// first line for a key wins.
+    #[test]
+    fn a_loginctl_property_is_read_by_its_whole_key() {
+        assert_eq!(property("Seat=seat0\nClass=user\n", "Class"), "user");
+        assert_eq!(property("Seat=seat0\n", "Class"), "", "missing");
+        assert_eq!(property("Seat=\nClass=user\n", "Seat"), "", "empty");
+        assert_eq!(property("Seat=  seat0 \n", "Seat"), "seat0", "spaces");
+        assert_eq!(
+            property("RemoteHost=192.0.2.7\nRemote=no\n", "Remote"),
+            "no",
+            "a longer key that starts the same is another key"
+        );
+        assert_eq!(property("Remote=yes\nRemote=no\n", "Remote"), "yes");
+        assert_eq!(property("Seat=\nSeat=seat0\n", "Seat"), "");
+        assert_eq!(property("", "Seat"), "", "no output");
+    }
+
+    /// Logind's answer fails closed: only `Remote=no` is not remote, and a
+    /// user that is missing or not a uid is nobody.
+    #[test]
+    fn a_session_is_remote_unless_logind_says_it_is_not() {
+        let seated = |uid, remote| (uid, remote, "seat0".to_string(), "user".to_string());
+        assert_eq!(
+            session_from("User=1000\nRemote=no\nSeat=seat0\nClass=user\n"),
+            seated(Some(1000), false)
+        );
+        for remote in ["", "Remote=\n", "Remote=yes\n", "Remote=No\n", "Remote=0\n"] {
+            let out = format!("User=1000\n{}Seat=seat0\nClass=user\n", remote);
+            assert_eq!(session_from(&out), seated(Some(1000), true), "{:?}", out);
+        }
+        for user in ["", "User=\n", "User=mike\n", "User=-1\n"] {
+            let out = format!("{}Remote=no\nSeat=seat0\nClass=user\n", user);
+            assert_eq!(session_from(&out), seated(None, false), "{:?}", out);
+        }
+        assert_eq!(session_from(""), (None, true, String::new(), String::new()));
+    }
+
+    /// A session is active only when logind says `Active=yes`.
+    #[test]
+    fn a_session_is_active_only_when_logind_says_so() {
+        let wayland = |active| ("wayland".to_string(), active);
+        assert_eq!(
+            session_kind_from("Type=wayland\nActive=yes\n"),
+            wayland(true)
+        );
+        for active in ["", "Active=\n", "Active=no\n", "Active=1\n"] {
+            let out = format!("Type=wayland\n{}", active);
+            assert_eq!(session_kind_from(&out), wayland(false), "{:?}", out);
+        }
+        assert_eq!(session_kind_from(""), (String::new(), false));
     }
 
     /// A process table the check reads instead of /proc and logind.
