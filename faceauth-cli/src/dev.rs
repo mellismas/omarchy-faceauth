@@ -116,7 +116,7 @@ fn run(argv: &[&str]) -> Result<()> {
             let user = user_arg(rest)?;
             let seconds = faceauth_daemon::server::sweep_seconds(seconds_arg(rest, 20.0)?);
             let threshold = threshold_arg(rest)?;
-            println!("Pose sweep for {}: {} s. Follow the cues; move slowly and keep your eyes on the screen.", user, seconds as u32);
+            println!("Pose sweep for {}: {} s. Follow the cues; move slowly and keep your eyes on the screen.", user, seconds);
             // Cues on a timer while the daemon records: five equal phases.
             let cues = [
                 "Face the camera",

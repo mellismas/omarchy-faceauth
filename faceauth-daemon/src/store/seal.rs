@@ -666,7 +666,7 @@ mod tests {
         set.version += 1;
         std::fs::write(&plain, serde_json::to_vec(&set).unwrap()).unwrap();
         let e = refused("alice");
-        assert!(e.contains("format 2") && e.contains("before enrolling"));
+        assert!(e.contains("format 2") && e.ends_with("move the file away before enrolling"));
 
         // The same when the sealed set beside it does not open either.
         let mut store = Store::open_with_probe(&dir, Sealing::Tpm, || Sealing::Tpm).unwrap();
