@@ -31,6 +31,18 @@ def folded_name(name: str) -> str:
     return unicodedata.normalize("NFD", folded).replace("\u0131", "i")
 
 
+def refusals(path: str) -> list[str]:
+    """Return one line for each reason to refuse this path; empty if there is none."""
+    reasons = []
+    name = path.rsplit("/", 1)[-1]
+    expected = folded_name(name)
+    if expected in PROTECTED and name != expected:
+        reasons.append(f"{path!a}: use the exact CODEOWNERS spelling {expected}")
+    if any(SHORT_NAME.fullmatch(folded_name(part)) for part in path.split("/")):
+        reasons.append(f"{path!a}: rename it, it looks like a Windows short name")
+    return reasons
+
+
 def main() -> int:
     """Check every path on stdin; return 0 if clean, 1 on a refused name, 2 on bad input."""
     if len(sys.argv) != 1:
@@ -51,19 +63,8 @@ def main() -> int:
 
     status = 0
     for path in paths:
-        name = path.rsplit("/", 1)[-1]
-        expected = folded_name(name)
-        if expected in PROTECTED and name != expected:
-            print(
-                f"{path!a}: use the exact CODEOWNERS spelling {expected}",
-                file=sys.stderr,
-            )
-            status = 1
-        if any(SHORT_NAME.fullmatch(folded_name(part)) for part in path.split("/")):
-            print(
-                f"{path!a}: rename it, it looks like a Windows short name",
-                file=sys.stderr,
-            )
+        for reason in refusals(path):
+            print(reason, file=sys.stderr)
             status = 1
     return status
 
