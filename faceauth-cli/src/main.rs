@@ -2,10 +2,10 @@
 //! prove the capture crate on hardware; enrol, test, doctor follow.
 
 use anyhow::{anyhow, bail, Context, Result};
-use args::{command_line, finish, only_args, opt, user_arg};
+use args::{command_line, finish, only_args, opt, seconds_arg, user_arg};
 use cam::{cam_graph, cam_probe};
 use doctor::doctor;
-use enroll::{at_rest_note, enroll_guided};
+use enroll::{at_rest_note, enroll_guided, poses_arg};
 use models::models_fetch;
 use presence::{
     away_flag, away_keys, away_summary, lock_time_edit, obscured_keys, presence_edit,
@@ -68,10 +68,7 @@ fn main() -> Result<()> {
             let (socket, user) = enroll_args(rest)?;
             let label = opt(rest, "--label").unwrap_or("enrol");
             if rest.contains(&"--terminal") {
-                let only: Vec<String> = opt(rest, "--poses")
-                    .map(|p| p.split(',').map(|s| s.trim().to_string()).collect())
-                    .unwrap_or_default();
-                return enroll_guided(&socket, &user, label, &only);
+                return enroll_guided(&socket, &user, label, &poses_arg(rest)?);
             }
             if !rest.contains(&"--look") {
                 // The walk-through, and the default: the daemon opens the
@@ -89,7 +86,7 @@ fn main() -> Result<()> {
                 }
                 return report_enrolled(&o);
             }
-            let seconds: f32 = opt(rest, "--seconds").unwrap_or("12").parse()?;
+            let seconds = seconds_arg(rest, 12.0)?;
             let count: usize = opt(rest, "--count").unwrap_or("10").parse()?;
             println!(
                 "Enrolling {}: look at the camera and move your head a little over the next {} s.",

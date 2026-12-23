@@ -55,6 +55,19 @@ pub(super) fn opt<'a>(rest: &'a [&str], key: &str) -> Option<&'a str> {
     opt_value(rest, key).ok().flatten()
 }
 
+/// `--seconds`, or `default` without one. A value no clock can hold (a
+/// negative one, NaN) is refused: the timers built from it would panic.
+pub(super) fn seconds_arg(rest: &[&str], default: f32) -> Result<f32> {
+    let Some(given) = opt(rest, "--seconds") else {
+        return Ok(default);
+    };
+    given
+        .parse()
+        .ok()
+        .filter(|s| std::time::Duration::try_from_secs_f32(*s).is_ok())
+        .ok_or_else(|| anyhow!("--seconds takes a number of seconds, not {:?}", given))
+}
+
 /// Refuse any of `options` that is given without its value, each time it is
 /// given.
 #[cfg(feature = "dev-tools")]

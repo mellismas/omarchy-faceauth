@@ -114,7 +114,7 @@ fn run(argv: &[&str]) -> Result<()> {
             let socket =
                 PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
             let user = user_arg(rest)?;
-            let seconds: f32 = opt(rest, "--seconds").unwrap_or("20").parse()?;
+            let seconds = seconds_arg(rest, 20.0)?;
             let threshold: f32 = opt(rest, "--threshold").unwrap_or("0.70").parse()?;
             println!("Pose sweep for {}: {} s. Follow the cues; move slowly and keep your eyes on the screen.", user, seconds as u32);
             // Cues on a timer while the daemon records: five equal phases.
@@ -261,7 +261,7 @@ fn run(argv: &[&str]) -> Result<()> {
                 PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
             let user = user_arg(rest)?;
             let rounds: usize = opt(rest, "--rounds").unwrap_or("8").parse()?;
-            let seconds: f32 = opt(rest, "--seconds").unwrap_or("3").parse()?;
+            let seconds = seconds_arg(rest, 3.0)?;
             println!("Pose readout for {}: {} rounds of {} s. Turn is yaw (negative left), pitch is nose_pitch (higher is chin down). Move and watch.", user, rounds, seconds);
             println!(
                 "{:>5} {:>7} {:>7} {:>7} {:>7} {:>7} {:>6}",

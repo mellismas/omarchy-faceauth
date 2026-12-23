@@ -429,6 +429,54 @@ fn an_option_that_would_not_be_used_is_refused() {
 }
 
 /// Bytes that are no text are a refusal like any other, not a crash.
+/// A length of time no clock can hold was a panic, and a pose that is not
+/// one of the five ran no round and still said "Saved".
+#[test]
+fn a_value_enroll_cannot_use_is_refused() {
+    let no_daemon = ["--user", "mike", "--socket", "/nonexistent/s"];
+    let refused = |command: &[&str], error: &str| {
+        let run = faceauth(&[command, &no_daemon].concat());
+        run.is(1, "", &format!("Error: {}\n", error));
+    };
+    let look = ["enroll", "--look", "--seconds"];
+    for value in ["NaN", "inf", "-20", "1e30", "ten"] {
+        let error = format!("--seconds takes a number of seconds, not {:?}", value);
+        refused(&[&look[..], &[value]].concat(), &error);
+        #[cfg(feature = "dev-tools")]
+        for tool in ["sweep", "pose"] {
+            refused(&[tool, "--seconds", value], &error);
+        }
+    }
+    for (list, pose) in [("upp", "upp"), ("up,Down", "Down"), ("", "")] {
+        let error = format!(
+            "unknown pose {:?}: --poses takes any of centre, left, right, up, down",
+            pose
+        );
+        refused(&["enroll", "--terminal", "--poses", list], &error);
+    }
+}
+
+/// Issue 66: with no more input, a look that was not read was asked for
+/// again for ever.
+#[test]
+fn the_terminal_enrolment_stops_when_its_input_has_ended() {
+    let (request, run) = asked(
+        &["enroll", "--terminal", "--poses", "up"],
+        json!({ "result": "error", "message": "no camera" }),
+    );
+    assert_eq!(request["enroll_pose"], "up");
+    assert!(
+        run.stdout.contains("Not read: no camera\n"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        run.stderr,
+        "Error: up was not read, and the input has ended, so there is nobody to ask for another try\n"
+    );
+    assert_eq!(run.code, Some(1));
+}
+
 #[test]
 fn an_argument_that_is_not_text_is_refused() {
     faceauth(&["doctor".as_ref(), OsStr::from_bytes(b"\xff")]).is(

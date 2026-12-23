@@ -2,7 +2,9 @@
 //! identity covers the poses a person uses at the machine rather than one
 //! frontal view. Also the note on how the saved templates rest.
 
-use anyhow::{anyhow, Result};
+use super::args::opt;
+use anyhow::{anyhow, bail, Result};
+use faceauth_daemon::auth::{Outcome, POSES, POSE_HINTS};
 use std::time::Duration;
 
 /// What the saved path says about how the templates rest.
@@ -12,6 +14,23 @@ pub(super) fn at_rest_note(path: &str) -> String {
     } else {
         "Note: templates are plaintext at rest (root 0600): the daemon could not seal them (its log says why).".into()
     }
+}
+
+/// The looks `--poses` names, or none for all five. One that does not exist
+/// is refused: no round would read it.
+pub(super) fn poses_arg(rest: &[&str]) -> Result<Vec<String>> {
+    let Some(list) = opt(rest, "--poses") else {
+        return Ok(Vec::new());
+    };
+    let named: Vec<&str> = list.split(',').map(str::trim).collect();
+    if let Some(unknown) = named.iter().find(|p| !POSES.contains(p)) {
+        bail!(
+            "unknown pose {:?}: --poses takes any of {}",
+            unknown,
+            POSES.join(", ")
+        );
+    }
+    Ok(named.into_iter().map(String::from).collect())
 }
 
 /// Five short rounds, one per look, so the identity covers the range of
@@ -24,7 +43,6 @@ pub(super) fn enroll_guided(
     label: &str,
     only: &[String],
 ) -> Result<()> {
-    use faceauth_daemon::auth::{Outcome, POSES, POSE_HINTS};
     println!("Enrolling {} in {}. Each takes about five seconds; the camera reads only frames in the look it asked for.", user, if only.is_empty() { "five looks".to_string() } else { format!("these looks: {}", only.join(", ")) });
     let mut total = 0usize;
     for (pose, hint) in POSES.iter().zip(POSE_HINTS.iter()) {
@@ -52,7 +70,10 @@ pub(super) fn enroll_guided(
                     use std::io::Write as _;
                     std::io::stdout().flush()?;
                     let mut line = String::new();
-                    std::io::stdin().read_line(&mut line)?;
+                    if std::io::stdin().read_line(&mut line)? == 0 {
+                        println!();
+                        bail!("{} was not read, and the input has ended, so there is nobody to ask for another try", pose);
+                    }
                     if line.trim().eq_ignore_ascii_case("s") {
                         break;
                     }

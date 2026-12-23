@@ -194,8 +194,10 @@ impl Step {
         })
     }
 
-    pub fn from_start(name: Option<&str>) -> Step {
-        match name.unwrap_or("welcome") {
+    /// The step a session begins at; `None` for a name that is no step.
+    pub fn from_start(name: Option<&str>) -> Option<Step> {
+        Some(match name.unwrap_or("welcome") {
+            "welcome" => Step::Welcome,
             #[cfg(feature = "dev-tools")]
             "record" => Step::Record,
             "distance" | "centre" => Step::Centre,
@@ -203,8 +205,8 @@ impl Step {
             "path" => Step::Path,
             "hold" => Step::Hold(0),
             "bridge" | "gestures" => Step::Bridge,
-            _ => Step::Welcome,
-        }
+            _ => return None,
+        })
     }
 }
 
@@ -311,7 +313,7 @@ mod tests {
 
     #[test]
     fn the_steps_run_in_order_and_end_at_verify() {
-        let mut s = Step::from_start(None);
+        let mut s = Step::from_start(None).unwrap();
         let mut names = vec![s.name().to_string()];
         while let Some(n) = s.next() {
             s = n;
@@ -357,17 +359,17 @@ mod tests {
         );
         assert_eq!(
             Step::from_start(Some("bridge")),
-            Step::Bridge,
+            Some(Step::Bridge),
             "Tune Gestures starts at the bridge"
         );
         assert_eq!(
             Step::from_start(Some("distance")),
-            Step::Centre,
+            Some(Step::Centre),
             "Add Look starts at the centre screen"
         );
         #[cfg(feature = "dev-tools")]
         {
-            assert_eq!(Step::from_start(Some("record")), Step::Record);
+            assert_eq!(Step::from_start(Some("record")), Some(Step::Record));
             assert_eq!(
                 Step::Record.next(),
                 None,
@@ -377,8 +379,14 @@ mod tests {
         #[cfg(not(feature = "dev-tools"))]
         assert_eq!(
             Step::from_start(Some("record")),
-            Step::Welcome,
+            None,
             "without dev-tools there is no record mode"
+        );
+        assert_eq!(Step::from_start(Some("welcome")), Some(Step::Welcome));
+        assert_eq!(
+            Step::from_start(Some("distence")),
+            None,
+            "a step that does not exist starts nothing"
         );
     }
 }

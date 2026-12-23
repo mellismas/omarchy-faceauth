@@ -146,6 +146,14 @@ fn run_inner(
         .flatten()
         .map(|u| u.uid.as_raw())
         .ok_or_else(|| anyhow!("unknown user {}", user))?;
+    let Some(mut step) = Step::from_start(start.start_at.as_deref()) else {
+        return Ok(Outcome::Error {
+            message: format!(
+                "unknown start step {:?}",
+                start.start_at.as_deref().unwrap_or_default()
+            ),
+        });
+    };
     if is_active() {
         return Ok(Outcome::Error {
             message: "an enrolment session is already running".into(),
@@ -193,7 +201,6 @@ fn run_inner(
     }
     let device = cap.identity.clone();
     let t0 = Instant::now();
-    let mut step = Step::from_start(start.start_at.as_deref());
     // The person's centre: learned in the centre step from a still, level
     // look at the screen. Until then the stored level stands in.
     // The centre pose in degrees, learned in the centre step.
