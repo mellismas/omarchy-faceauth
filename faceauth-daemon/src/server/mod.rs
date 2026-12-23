@@ -27,6 +27,7 @@ pub use client::{
     ask, ask_consent, consent_ack, consent_answer, consent_passwordless, consent_rearm,
     delete_templates, enrol_control, enrol_session, enroll, ping, presence_mode, probe, send,
 };
+pub use handle::look_seconds;
 pub use locality::Locality;
 pub use serve::serve;
 

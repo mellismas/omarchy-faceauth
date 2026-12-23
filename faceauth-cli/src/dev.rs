@@ -115,7 +115,7 @@ fn run(argv: &[&str]) -> Result<()> {
                 PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
             let user = user_arg(rest)?;
             let seconds = seconds_arg(rest, 20.0)?;
-            let threshold: f32 = opt(rest, "--threshold").unwrap_or("0.70").parse()?;
+            let threshold: f32 = number_arg(rest, "--threshold", 0.70, "a number")?;
             println!("Pose sweep for {}: {} s. Follow the cues; move slowly and keep your eyes on the screen.", user, seconds as u32);
             // Cues on a timer while the daemon records: five equal phases.
             let cues = [
@@ -250,7 +250,7 @@ fn run(argv: &[&str]) -> Result<()> {
             let socket =
                 PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
             let user = user_arg(rest)?;
-            let rounds: usize = opt(rest, "--rounds").unwrap_or("8").parse()?;
+            let rounds: usize = number_arg(rest, "--rounds", 8, "a whole number")?;
             let seconds = seconds_arg(rest, 3.0)?;
             println!("Pose readout for {}: {} rounds of {} s. Turn is yaw (negative left), pitch is nose_pitch (higher is chin down). Move and watch.", user, rounds, seconds);
             println!(
@@ -878,8 +878,8 @@ fn enroll(rest: &[&str]) -> Result<()> {
     let store = dev_store(opt(rest, "--store").ok_or_else(|| anyhow!("--store DIR"))?)?;
     let user = user_arg(rest)?;
     let label = opt(rest, "--label").unwrap_or("enrol").to_string();
-    let seconds: u64 = opt(rest, "--seconds").unwrap_or("12").parse()?;
-    let count: usize = opt(rest, "--count").unwrap_or("10").parse()?;
+    let seconds: u64 = number_arg(rest, "--seconds", 12, "a whole number of seconds")?;
+    let count: usize = number_arg(rest, "--count", 10, "a whole number")?;
     let mut p = faceauth_engine::Pipeline::load(&dir)?;
     // The account and the camera the templates bind to, resolved before
     // the capture: the store requires both, so this path writes the same

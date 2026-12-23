@@ -139,7 +139,7 @@ fn the_walk_through_enrolment_reports_what_it_saved_or_why_not() {
 #[test]
 fn the_one_look_enrolment_reports_what_it_saved_or_the_whole_answer() {
     let args = ["enroll", "--look", "--seconds", "2", "--count", "3"];
-    let cue = "Enrolling mike: look at the camera and move your head a little over the next 2 s.\n";
+    let cue = "Enrolling mike: look at the camera and move your head a little, for up to 4 s.\n";
     let (request, run) = asked(&args, enrolled("/t/mike.json"));
     assert_eq!(
         request,
@@ -445,6 +445,17 @@ fn a_value_enroll_cannot_use_is_refused() {
         for tool in ["sweep", "pose"] {
             refused(&[tool, "--seconds", value], &error);
         }
+    }
+    for value in ["abc", "-3", "2.5"] {
+        let error = format!("--count takes a whole number, not {:?}", value);
+        refused(&["enroll", "--look", "--count", value], &error);
+    }
+    #[cfg(feature = "dev-tools")]
+    {
+        let rounds = "--rounds takes a whole number, not \"few\"";
+        refused(&["pose", "--rounds", "few"], rounds);
+        let threshold = "--threshold takes a number, not \"high\"";
+        refused(&["sweep", "--threshold", "high"], threshold);
     }
     for (list, pose) in [("upp", "upp"), ("up,Down", "Down"), ("", "")] {
         let error = format!(

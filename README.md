@@ -278,7 +278,7 @@ templates unless told to keep them.
 faceauth doctor [--user NAME] [--json]
 faceauth enroll [--user NAME] [--label TEXT] [--start distance]      the walk-through window (default)
 faceauth enroll [--user NAME] [--label TEXT] --terminal [--poses up,down]
-faceauth enroll [--user NAME] [--label TEXT] --look [--seconds N] [--count N]   one look of 4 to 20 s for 3 to 40 samples, no walk-through
+faceauth enroll [--user NAME] [--label TEXT] --look [--seconds N] [--count N]   one look for 3 to 40 samples, within 4 to 20 s, no walk-through
 faceauth calibrate [--user NAME] --guided
 faceauth auth [--user NAME] [--socket PATH] [--consent] [--note TEXT]
 faceauth probe [--user NAME]                   one short look: is a face there, and is it likely you?

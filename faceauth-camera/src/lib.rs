@@ -6,9 +6,10 @@
 //! - plain V4L2 capture nodes (UVC webcams and IR cameras), through [`Camera`]
 //!   with the format negotiated from what the node offers.
 //!
-//! The exposure and colour loops live in [`calib`] and are pure functions of
-//! the frame; [`Camera`] applies their output through V4L2 controls, and the
-//! IR illuminator is a control on the IR sensor ([`Illuminator`]).
+//! The exposure and colour loops live in [`calib`] and touch no device: each
+//! works out the next setting from the frame and what it kept from earlier
+//! ones. [`Camera`] applies it through V4L2 controls, and the IR illuminator
+//! is a control on the IR sensor ([`Illuminator`]).
 
 pub mod calib;
 pub mod frames;

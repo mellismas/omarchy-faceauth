@@ -116,6 +116,11 @@ struct Request {
     presence_mode: Option<String>,
 }
 
+/// How long a look for `enroll --look` may take, whatever was asked for.
+pub fn look_seconds(asked: f32) -> f32 {
+    asked.clamp(4.0, 20.0)
+}
+
 pub(super) fn handle(
     mut stream: UnixStream,
     auth: &Mutex<Authenticator>,
@@ -509,7 +514,7 @@ pub(super) fn handle(
             Some(mut a) => a.enroll(
                 &req.user,
                 label,
-                req.seconds.unwrap_or(12.0).clamp(4.0, 20.0),
+                look_seconds(req.seconds.unwrap_or(12.0)),
                 req.count.unwrap_or(10),
                 req.enroll_pose.as_deref(),
             ),
