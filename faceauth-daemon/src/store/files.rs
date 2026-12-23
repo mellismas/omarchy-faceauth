@@ -414,10 +414,22 @@ impl Store {
     /// (`check_can_replace`), and a set it cannot read goes aside only on
     /// the credential tool's own verdict. A TPM that is busy, unreachable
     /// or slow keeps the good set, and the enrolment fails instead of
-    /// starting over with nothing (F2, on both paths).
+    /// starting over with nothing (F2, on both paths). The tool's words are
+    /// not proof of a verdict: a machine that cannot open a freshly sealed
+    /// test value either is itself at fault, and once it can, the set gets a
+    /// second try.
     pub fn open_for_enrolment(&self, user: &str) -> Result<Option<UserTemplates>> {
         self.check_can_replace(user)?;
-        match self.load(user) {
+        let opened = match self.load(user) {
+            Err(e) if self.is_sealed(user) && is_definitive(&e) => {
+                if let Sealing::Plain(why) = (self.probe)() {
+                    bail!("templates for {} are kept, because this machine cannot open a freshly sealed test value either ({}); try again later: {:#}", user, why, e);
+                }
+                self.load(user)
+            }
+            opened => opened,
+        };
+        match opened {
             Ok(t) => Ok(t),
             Err(e) => match self.set_aside_if_unreadable(user, &e)? {
                 Some(aside) => {

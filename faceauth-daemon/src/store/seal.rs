@@ -45,7 +45,7 @@ impl Sealing {
         {
             Ok(back) if back == b"probe" => Sealing::Tpm,
             Ok(_) => Sealing::Plain("TPM probe round trip returned different bytes".into()),
-            Err(e) => Sealing::Plain(format!("TPM probe failed: {}", e)),
+            Err(e) => Sealing::Plain(format!("TPM probe failed: {:#}", e)),
         }
     }
 
@@ -337,15 +337,25 @@ mod tests {
     /// A credential tool that answers with this script's exit code and
     /// stderr, for driving `open_for_enrolment` through a real unseal.
     fn fake_creds(dir: &Path, name: &str, code: i32, stderr: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
+        script(dir, name, &format!("echo '{}' >&2\nexit {}", stderr, code))
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let p = dir.join(name);
-        std::fs::write(
-            &p,
-            format!("#!/bin/sh\necho '{}' >&2\nexit {}\n", stderr, code),
-        )
-        .unwrap();
+        std::fs::write(&p, format!("#!/bin/sh\n{}\n", body)).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
+    }
+
+    /// A store that seals, holding a sealed blob for alice, and what it hears
+    /// when it asks the TPM again.
+    fn alice_sealed(name: &str, probe: fn() -> Sealing) -> (PathBuf, Store, PathBuf) {
+        let dir = temp(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open_with_probe(&dir, Sealing::Tpm, probe).unwrap();
+        let sealed = store.sealed_path_for("alice").unwrap();
+        std::fs::write(&sealed, b"a good sealed blob").unwrap();
+        (dir, store, sealed)
     }
 
     /// The walk-through and the terminal enrolment open the set the same
@@ -354,11 +364,7 @@ mod tests {
     /// round-4 C8).
     #[test]
     fn enrolment_keeps_a_sealed_set_the_tpm_could_not_open_in_time() {
-        let dir = temp("openenrol");
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut store = Store::open_with_probe(&dir, Sealing::Tpm, || Sealing::Tpm).unwrap();
-        let sealed = store.sealed_path_for("alice").unwrap();
-        std::fs::write(&sealed, b"a good sealed blob").unwrap();
+        let (dir, mut store, sealed) = alice_sealed("openenrol", || Sealing::Tpm);
 
         store.creds_bin = fake_creds(&dir, "creds-timeout.sh", 124, "");
         let e = store.open_for_enrolment("alice").unwrap_err();
@@ -397,6 +403,48 @@ mod tests {
         assert!(sealed2.exists());
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    /// The tool's words alone are not enough: when the TPM fails on a test
+    /// value too, the fault is the TPM's and the sealed set stays.
+    #[test]
+    fn enrolment_keeps_a_sealed_set_while_the_tpm_fails_on_a_test_value_too() {
+        let (dir, mut store, sealed) = alice_sealed("openenrol-lockout", || {
+            Sealing::Plain("TPM probe failed".into())
+        });
+        let said = "Failed to unseal secret using TPM2: No locks available";
+        store.creds_bin = fake_creds(&dir, "creds-lockout.sh", 1, said);
+        let opened = store.open_for_enrolment("alice");
+        assert!(sealed.exists(), "a locked-out TPM keeps the blob");
+        let e = format!("{:#}", opened.unwrap_err());
+        assert!(e.contains("templates for alice are kept"), "{}", e);
+        assert!(e.contains(said), "{}", e);
+
+        // The TPM has no part in a damaged plaintext file: that error is told
+        // as it is.
+        std::fs::remove_file(&sealed).unwrap();
+        std::fs::write(store.path_for("alice").unwrap(), "{").unwrap();
+        let e = format!("{:#}", store.open_for_enrolment("alice").unwrap_err());
+        assert!(e.starts_with("parse "), "{}", e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The fault can pass between the failed open and the test value, so the
+    /// set gets a second try before it goes aside.
+    #[test]
+    fn enrolment_tries_a_sealed_set_again_once_a_test_value_opens() {
+        let (dir, mut store, sealed) = alice_sealed("openenrol-again", || Sealing::Tpm);
+        let set = UserTemplates::new("alice", 1000, "glintr100");
+        std::fs::write(dir.join("set"), serde_json::to_string(&set).unwrap()).unwrap();
+        store.creds_bin = script(
+            &dir,
+            "creds-again.sh",
+            "cd \"${0%/*}\" || exit 1\n[ -e tried ] && exec cat set\n: > tried\necho 'No locks available' >&2\nexit 1",
+        );
+        let opened = store.open_for_enrolment("alice").unwrap();
+        assert_eq!(opened.expect("the set opens").user, "alice");
+        assert!(sealed.exists(), "and stays where it is");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Runs the real thing when it can (root, TPM). Otherwise it is skipped,
