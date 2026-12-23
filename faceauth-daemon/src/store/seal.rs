@@ -122,7 +122,7 @@ pub enum UnsealFailure {
 impl std::fmt::Display for UnsealFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            UnsealFailure::Definitive => "the credential cannot be decrypted",
+            UnsealFailure::Definitive => "the credential tool refused",
             UnsealFailure::Transient => "the credential service could not be reached",
         })
     }

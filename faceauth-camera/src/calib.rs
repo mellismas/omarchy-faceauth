@@ -2,7 +2,8 @@
 //! the reference machine (Surface Book 2, ov7251 IR and ov5693 RGB sensors).
 //!
 //! Everything here works on linear 10-bit samples. Nothing here touches a
-//! device: the loops compute the next setting and the caller applies it.
+//! device itself: the loops compute the next setting, and the caller applies
+//! it or passes in the write.
 
 /// A rectangular metering window in pixel coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]

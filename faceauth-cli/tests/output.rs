@@ -428,7 +428,6 @@ fn an_option_that_would_not_be_used_is_refused() {
     }
 }
 
-/// Bytes that are no text are a refusal like any other, not a crash.
 /// A length of time no clock can hold was a panic, and a pose that is not
 /// one of the five ran no round and still said "Saved".
 #[test]
@@ -477,6 +476,7 @@ fn the_terminal_enrolment_stops_when_its_input_has_ended() {
     assert_eq!(run.code, Some(1));
 }
 
+/// Bytes that are no text are a refusal like any other, not a crash.
 #[test]
 fn an_argument_that_is_not_text_is_refused() {
     faceauth(&["doctor".as_ref(), OsStr::from_bytes(b"\xff")]).is(

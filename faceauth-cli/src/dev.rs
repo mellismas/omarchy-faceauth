@@ -1245,7 +1245,7 @@ fn liveness_capture(rest: &[&str]) -> Result<()> {
 /// a test (F13); root probes as the daemon does.
 fn dev_store(dir: &str) -> Result<faceauth_daemon::store::Store> {
     use faceauth_daemon::store::{Sealing, Store};
-    if unsafe { libc_geteuid() } == 0 {
+    if nix::unistd::geteuid().is_root() {
         Store::open(dir)
     } else {
         Store::open_with(dir, Sealing::Plain("development store, not root".into()))

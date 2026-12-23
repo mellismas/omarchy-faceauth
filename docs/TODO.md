@@ -6,7 +6,7 @@ Follow-ups recorded from code review. Each entry says whether it has been verifi
 
 Status: open until the check is done.
 
-The duplicate-code cleanup in `faceauth-cli` moved the step that adjusts the camera's exposure into `AutoExposure::track` in `faceauth-camera/src/calib.rs`, and the face box's metering window into `metering_window` beside it. Every login uses both: `IrCapture::next` steps the exposure and `IrCapture::meter_on` sets the window. A replay of scripted frames gave the same settings before and after, and unit tests cover both functions, but no test covers what those two pass to them, because that needs a real camera.
+The duplicate-code cleanup in `faceauth-cli` moved the step that adjusts the camera's exposure into `AutoExposure::track` in `faceauth-camera/src/calib.rs`, and the face box's metering window into `metering_window` beside it. Face authentication uses both: `IrCapture::next` steps the exposure and `IrCapture::meter_on` sets the window. A replay of scripted frames gave the same settings before and after, and unit tests cover both functions, but no test covers what those two pass to them, because that needs a real camera.
 
 Before a build with this change becomes the one a live login relies on, check the exposure with the real camera in a dark room and in a bright one: the picture settles neither black nor washed out, and an enrolled face unlocks in both, with password login still working if it doesn't. The owner picks the time.
 
