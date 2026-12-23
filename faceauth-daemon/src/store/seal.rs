@@ -604,14 +604,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = Store::open_with(&dir, Sealing::Plain("test".into())).unwrap();
         let plain = store.path_for("alice").unwrap();
-        for damaged in [&b"{"[..], b"\xff\xfe", br#"{"version":1,"user":"alice"}"#] {
+        let mut set = UserTemplates::new("alice", 1000, "glintr100");
+        set.templates.push(tmpl(vec![1.0, 0.0], 1, CAM));
+        // One byte wrong in the model's name: not another model's set.
+        let mut bad_byte = serde_json::to_vec(&set).unwrap();
+        let at = bad_byte.windows(9).position(|w| w == b"glintr100");
+        bad_byte[at.unwrap()] = 0xff;
+        for damaged in [&b"{"[..], br#"{"version":1,"user":"alice"}"#, &bad_byte] {
             std::fs::write(&plain, damaged).unwrap();
             assert!(store.load("alice").is_err());
             assert!(store.open_for_enrolment("alice").unwrap().is_none());
             assert_eq!(std::fs::read(&plain).unwrap(), damaged, "nothing saved yet");
         }
-        let mut set = UserTemplates::new("alice", 1000, "glintr100");
-        set.templates.push(tmpl(vec![1.0, 0.0], 1, CAM));
         store.save(&set).unwrap();
         assert!(store.open_for_enrolment("alice").unwrap().is_some());
 

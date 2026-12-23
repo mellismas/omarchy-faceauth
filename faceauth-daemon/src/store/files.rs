@@ -155,12 +155,12 @@ impl Store {
             .unwrap_or(false)
     }
 
-    fn parse(&self, text: &str, p: &Path, user: &str) -> Result<Option<UserTemplates>> {
+    fn parse(&self, json: &[u8], p: &Path, user: &str) -> Result<Option<UserTemplates>> {
         // A file that does not parse is unreadable, whatever it lacks: a
         // record from before the camera and the uid were required is
         // re-enrolled, never read with the checks those fields carry
         // skipped (H5).
-        let t: UserTemplates = serde_json::from_str(text).with_context(|| {
+        let t: UserTemplates = serde_json::from_slice(json).with_context(|| {
             format!(
                 "parse {}: not a template set this build reads; re-enrol",
                 p.display()
@@ -230,9 +230,9 @@ impl Store {
             }
             let blob =
                 std::fs::read(&sealed).with_context(|| format!("read {}", sealed.display()))?;
-            let text = unseal(&self.creds_bin, &cred_name(user), &blob)
+            let json = unseal(&self.creds_bin, &cred_name(user), &blob)
                 .with_context(|| format!("unseal {}", sealed.display()))?;
-            let t = self.parse(&String::from_utf8_lossy(&text), &sealed, user)?;
+            let t = self.parse(&json, &sealed, user)?;
             if let Some(t) = &t {
                 if let Ok(mut c) = self.cache.lock() {
                     c.insert(user.to_string(), (fp, t.clone()));
@@ -244,8 +244,8 @@ impl Store {
         if !plain.exists() {
             return Ok(None);
         }
-        let text = std::fs::read(&plain).with_context(|| format!("read {}", plain.display()))?;
-        let t = self.parse(&String::from_utf8_lossy(&text), &plain, user)?;
+        let json = std::fs::read(&plain).with_context(|| format!("read {}", plain.display()))?;
+        let t = self.parse(&json, &plain, user)?;
         if let Some(t) = &t {
             self.seal_plaintext(t, &plain);
         }
