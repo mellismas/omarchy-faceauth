@@ -242,11 +242,11 @@ mod tests {
         assert!(e.contains("refusing to write them in plaintext"), "{}", e);
         assert!(sealed.exists(), "the sealed file must survive");
         assert!(!store.path_for("alice").unwrap().exists());
-        // Loading it fails (it is not a blob), and enrolment's recovery does
-        // not set it aside either: on a store that cannot seal, that would be
-        // the same downgrade by another route (F2).
+        // Loading it fails (it is not a blob), and an enrolment does not
+        // start over from it either: on a store that cannot seal, that would
+        // be the same downgrade by another route (F2).
         assert!(store.load("alice").is_err());
-        let e = store.set_aside_unreadable("alice").unwrap_err().to_string();
+        let e = store.open_for_enrolment("alice").unwrap_err().to_string();
         assert!(e.contains("enrolment refused"), "{}", e);
         assert!(
             sealed.exists(),
@@ -322,41 +322,17 @@ mod tests {
             "an I/O failure says nothing about the blob"
         );
 
-        // A store that can seal, and a sealed blob it could not open.
-        let dir = temp("aside");
-        let _ = std::fs::remove_dir_all(&dir);
-        let store = Store::open_with_probe(&dir, Sealing::Tpm, || Sealing::Tpm)
-            .unwrap()
-            .without_creds();
-        let sealed = store.sealed_path_for("alice").unwrap();
-        std::fs::write(&sealed, b"blob").unwrap();
-        assert!(store
-            .set_aside_if_unreadable("alice", &transient)
-            .unwrap()
-            .is_none());
-        assert!(sealed.exists(), "a transient failure keeps the blob");
-        assert!(store
-            .set_aside_if_unreadable("alice", &definitive)
-            .unwrap()
-            .is_some());
-        assert!(!sealed.exists(), "a definitive failure sets it aside");
-
         // A store that cannot seal refuses to replace a sealed set, so the
         // recovery cannot downgrade it (the round-3 PoC, inverted).
-        let (dir2, plain, sealed2) = plain_store_with_a_sealed_set("noaside");
+        let (dir, plain, sealed) = plain_store_with_a_sealed_set("noaside");
         let e = plain.check_can_replace("alice").unwrap_err().to_string();
         assert!(e.contains("enrolment refused"), "{}", e);
-        assert!(
-            plain.set_aside_if_unreadable("alice", &definitive).is_err(),
-            "no set-aside on a store that would then write plaintext"
-        );
-        assert!(sealed2.exists());
+        assert!(sealed.exists());
         assert!(
             plain.check_can_replace("bob").is_ok(),
             "a user without sealed templates may enrol plain"
         );
         let _ = std::fs::remove_dir_all(dir);
-        let _ = std::fs::remove_dir_all(dir2);
     }
 
     /// A credential tool that answers with this script's exit code and
@@ -487,6 +463,7 @@ mod tests {
             Some(1),
             "starts from nothing"
         );
+        assert_eq!(std::fs::read(&sealed).unwrap(), b"damaged", "not yet saved");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -550,11 +527,7 @@ mod tests {
             store.open_for_enrolment("alice").unwrap().is_none(),
             "the tool's verdict starts a fresh set"
         );
-        assert!(!sealed.exists(), "and sets the old one aside");
-        assert!(std::fs::read_dir(&dir).unwrap().flatten().any(|e| e
-            .file_name()
-            .to_string_lossy()
-            .starts_with("alice.cred.unreadable-")));
+        assert!(sealed.exists(), "and keeps the old one until it is saved");
 
         // A store that cannot seal refuses before it touches the blob.
         let (dir2, plain, sealed2) = plain_store_with_a_sealed_set("openenrol-plain");
@@ -747,7 +720,7 @@ mod tests {
             let e = store.load("alice").unwrap_err().to_string();
             assert!(e.ends_with("; re-enrol"), "{}", e);
             assert!(store.open_for_enrolment("alice").unwrap().is_none());
-            assert!(!sealed.exists(), "set aside");
+            assert!(sealed.exists(), "kept until the new set is saved");
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -767,6 +740,56 @@ mod tests {
         let opened = store.open_for_enrolment("alice").unwrap();
         assert_eq!(opened.expect("the set opens").user, "alice");
         assert!(sealed.exists(), "and stays where it is");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A TPM that fails on the set twice and works in between looks like a set
+    /// that is no good. Enrolling must not lose it: it stays in place until
+    /// the new set is saved, and is kept beside that one, to be put back.
+    #[test]
+    fn enrolment_does_not_lose_a_good_sealed_set_the_tpm_fails_on() {
+        let (dir, mut store, sealed) = alice_sealed("openenrol-kept", || Sealing::Tpm);
+        let mut set = UserTemplates::new("alice", 1000, "glintr100");
+        set.templates.push(tmpl(vec![1.0, 0.0], 1, CAM));
+        set.templates.push(tmpl(vec![0.0, 1.0], 2, CAM));
+        std::fs::write(&sealed, serde_json::to_vec(&set).unwrap()).unwrap();
+        let said = "Failed to unseal secret using TPM2: State not recoverable";
+        let failing = fake_creds(&dir, "creds-failing.sh", 1, said);
+        let working = script(&dir, "creds-echo.sh", "cat");
+        let looks = |store: &Store| store.load("alice").unwrap().unwrap().templates.len();
+        let aside = || {
+            let all = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path());
+            let kept = |p: &PathBuf| p.to_string_lossy().contains("alice.cred.unreadable-");
+            all.filter(kept).collect::<Vec<_>>()
+        };
+
+        // Cancelled, or the window never came up: nothing has changed.
+        store.creds_bin = failing;
+        assert!(store.open_for_enrolment("alice").unwrap().is_none());
+        store.creds_bin = working;
+        assert_eq!(looks(&store), 2, "the set opens again");
+
+        // Seen through, with several saves: the first keeps the old set.
+        store.creds_bin = dir.join("creds-failing.sh");
+        let old = std::fs::read(&sealed).unwrap();
+        std::fs::write(&sealed, old).unwrap(); // Not in the cache any more.
+        assert!(store.open_for_enrolment("alice").unwrap().is_none());
+        store.creds_bin = dir.join("creds-echo.sh");
+        set.templates.pop();
+        store.save(&set).unwrap();
+        store.save(&set).unwrap();
+        assert_eq!(looks(&store), 1);
+        let kept = aside();
+        assert_eq!(kept.len(), 1, "{:?}", kept);
+
+        // The way back, with the daemon running.
+        std::fs::rename(&kept[0], &sealed).unwrap();
+        assert_eq!(looks(&store), 2, "put back");
+
+        // An enrolment that opened the set replaces it without a copy.
+        assert!(store.open_for_enrolment("alice").unwrap().is_some());
+        store.save(&set).unwrap();
+        assert!(aside().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

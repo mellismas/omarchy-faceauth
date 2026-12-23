@@ -428,7 +428,9 @@ are unit-tested without hardware.
 
 Templates are sealed with `systemd-creds` to the TPM, scoped to root with
 the host secret in the mix, with no recovery key anywhere on disk: a
-template that cannot be unsealed is set aside and re-enrolled. Each
+template that cannot be unsealed is re-enrolled. The old file stays until
+the new set is saved and is then kept as `<user>.cred.unreadable-<seconds>`;
+if the TPM was at fault, renaming it back to `<user>.cred` restores it. Each
 template records the camera that enrolled it and matches only there. Match
 scores go to root callers only, never to the lock screen's helper or a user
 shell, and never to the journal at info level, because a visible score is a

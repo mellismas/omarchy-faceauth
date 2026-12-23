@@ -8,7 +8,7 @@ use super::templates::{UserTemplates, FORMAT_VERSION, MAX_TEMPLATES};
 #[cfg(test)]
 use super::test_support::{temp, tmpl, CAM};
 use anyhow::{anyhow, bail, Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
@@ -70,6 +70,9 @@ pub struct Store {
     /// When a load last failed to seal a user's set it found in the clear. By
     /// user, because the fault can be in one set.
     seal_failed: Mutex<HashMap<String, Instant>>,
+    /// Users whose enrolment starts from nothing because their sealed set did
+    /// not open. Its first save keeps that set (`put_in_place`).
+    starting_over: Mutex<HashSet<String>>,
     /// How to re-probe sealing (tests inject one that stays plain).
     probe: fn() -> Sealing,
     /// The credential tool. Tests point it at /bin/false: an unseal from a
@@ -123,6 +126,7 @@ impl Store {
             sealing: Arc::new(Mutex::new(sealing)),
             asked: Mutex::new(None),
             seal_failed: Mutex::new(HashMap::new()),
+            starting_over: Mutex::new(HashSet::new()),
             probe,
             creds_bin: PathBuf::from(SYSTEMD_CREDS),
             cache: Mutex::new(HashMap::new()),
@@ -281,15 +285,19 @@ impl Store {
             }
             return Ok(t);
         }
-        if !plain.exists() {
-            return Ok(None);
-        }
-        let json = std::fs::read(&plain).with_context(|| format!("read {}", plain.display()))?;
-        let t = self.parse(&json, &plain, user)?;
+        let t = self.read_in_the_clear(user, &plain)?;
         if let Some(t) = &t {
             self.seal_plaintext(t, &plain);
         }
         Ok(t)
+    }
+
+    fn read_in_the_clear(&self, user: &str, plain: &Path) -> Result<Option<UserTemplates>> {
+        if !plain.exists() {
+            return Ok(None);
+        }
+        let json = std::fs::read(plain).with_context(|| format!("read {}", plain.display()))?;
+        self.parse(&json, plain, user)
     }
 
     /// `t` was found in the clear in `plain`: seal it if this machine can,
@@ -449,7 +457,7 @@ impl Store {
             f.write_all(&bytes)?;
             f.sync_all()?;
         }
-        std::fs::rename(&tmp, &target)?;
+        self.put_in_place(&t.user, &tmp, &target)?;
         guard.1 = false;
         if let Some(other) = remove {
             if other.exists() {
@@ -495,41 +503,38 @@ impl Store {
         Ok(())
     }
 
-    /// Enrolment's recovery from a blob this machine can no longer open (a
-    /// cleared TPM, a firmware reset, a corrupt file): set it aside as
-    /// `<user>.cred.unreadable-<unix seconds>` so a fresh set can be written.
-    /// Root-only by way of its only caller (enrolment), and never on the
-    /// authentication path.
-    pub fn set_aside_unreadable(&self, user: &str) -> Result<Option<PathBuf>> {
+    /// Replace the user's set with the staged `new`. A sealed set that this
+    /// enrolment could not open stays as `<user>.cred.unreadable-<unix
+    /// seconds>`, because the TPM may have been at fault: renaming it back
+    /// restores it. A link and not a move, so there is a set under the real
+    /// name throughout.
+    fn put_in_place(&self, user: &str, new: &Path, target: &Path) -> Result<()> {
         let sealed = self.sealed_path_for(user)?;
-        if !sealed.exists() {
-            return Ok(None);
+        let unopened = self.starting_over.lock().is_ok_and(|s| s.contains(user));
+        if unopened && sealed.exists() {
+            let aside = self
+                .dir
+                .join(format!("{}.cred.unreadable-{}", user, now_secs()));
+            std::fs::hard_link(&sealed, &aside)
+                .with_context(|| format!("set aside {}", sealed.display()))?;
+            log::warn!(
+                "{}: replaced without being opened; kept as {}",
+                sealed.display(),
+                aside.display()
+            );
         }
-        self.check_can_replace(user)?;
-        let aside = self
-            .dir
-            .join(format!("{}.cred.unreadable-{}", user, now_secs()));
-        std::fs::rename(&sealed, &aside)
-            .with_context(|| format!("set aside {}", sealed.display()))?;
-        if let Ok(mut c) = self.cache.lock() {
-            c.remove(user);
-        }
-        Ok(Some(aside))
+        std::fs::rename(new, target)?;
+        self.start_over(user, false);
+        Ok(())
     }
 
-    /// Enrolment's recovery, narrowed to what it is for: the blob goes aside
-    /// only when `e` is the credential tool's verdict on it (or a parse
-    /// failure of what it decrypted). A TPM that is busy, missing from the
-    /// sandbox, or slow is not a reason to discard a good set (F2).
-    pub fn set_aside_if_unreadable(
-        &self,
-        user: &str,
-        e: &anyhow::Error,
-    ) -> Result<Option<PathBuf>> {
-        if !is_definitive(e) {
-            return Ok(None);
+    fn start_over(&self, user: &str, yes: bool) {
+        let mut s = self.starting_over.lock().unwrap_or_else(|e| e.into_inner());
+        if yes {
+            s.insert(user.to_string());
+        } else {
+            s.remove(user);
         }
-        self.set_aside_unreadable(user)
     }
 
     /// Seal `json`, then open the result and compare. It replaces the only good
@@ -566,59 +571,65 @@ impl Store {
 
     /// The one way an enrolment opens a user's set, terminal or
     /// walk-through: the store must be allowed to replace what it holds
-    /// (`check_can_replace`), and a set it cannot read goes aside only on
-    /// the credential tool's own verdict. A TPM that is busy, unreachable
-    /// or slow keeps the good set, and the enrolment fails instead of
-    /// starting over with nothing (F2, on both paths). The tool's words are
-    /// not proof of a verdict: a machine that cannot open a freshly sealed
-    /// test value either is itself at fault, and once it can, the set gets a
-    /// second try.
+    /// (`check_can_replace`), and it starts over from a set it cannot read
+    /// only on the credential tool's own verdict. That set stays in place
+    /// until the new one is saved: an enrolment that is cancelled or fails
+    /// changes nothing. A TPM that is busy, unreachable or slow fails the
+    /// enrolment instead of starting over with nothing (F2, on both paths).
+    /// The tool's words are not proof of a verdict: a machine that cannot
+    /// open a freshly sealed test value either is itself at fault, and once
+    /// it can, the set gets a second try.
     pub fn open_for_enrolment(&self, user: &str) -> Result<Option<UserTemplates>> {
         self.check_can_replace(user)?;
-        let opened = match self.load_or_start_over(user) {
-            Err(e) if self.is_sealed(user) && is_definitive(&e) => {
-                if let Sealing::Plain(why) = (self.probe)() {
-                    // Only logged: it may say to re-enrol, which just failed.
-                    log::warn!("enrolment for {}: {:#}", user, e);
-                    bail!("templates for {} are kept, because this machine cannot open a freshly sealed test value either ({}); try again later", user, why);
-                }
+        self.start_over(user, false);
+        let refused = |e: &anyhow::Error| self.is_sealed(user) && is_definitive(e);
+        let opened = match self.load(user) {
+            Err(e) if refused(&e) => {
+                self.check_test_value_opens(user, &e)?;
                 self.load(user)
             }
             opened => opened,
         };
+        let opened = match opened {
+            Err(e) if refused(&e) => self.start_without_the_sealed_set(user, &e),
+            opened => opened,
+        };
+        // A file in the clear that was read but does not parse counts as
+        // none, since enrolling again is the only way past it. The file stays
+        // until the new set is saved. A set that parses is never replaced
+        // here, even one for another account or in another format: it is good
+        // somewhere.
         match opened {
-            Ok(t) => Ok(t),
-            Err(e) => match self.set_aside_if_unreadable(user, &e)? {
-                Some(aside) => {
-                    log::warn!(
-                        "enrolment for {}: existing templates unreadable ({}); set aside as {}",
-                        user,
-                        e,
-                        aside.display()
-                    );
-                    // A crash may have left the set in the clear beside it.
-                    self.load_or_start_over(user)
-                }
-                None => Err(e),
-            },
-        }
-    }
-
-    /// `load` for an enrolment: a file in the clear that was read but does
-    /// not parse counts as none, since enrolling again is the only way past
-    /// it. The file stays until the new set is saved. A set that parses is
-    /// never replaced here, even one for another account or in another
-    /// format: it is good somewhere.
-    fn load_or_start_over(&self, user: &str) -> Result<Option<UserTemplates>> {
-        let in_the_clear =
-            || !self.is_sealed(user) && self.path_for(user).is_ok_and(|p| p.exists());
-        match self.load(user) {
-            Err(e) if in_the_clear() && does_not_parse(&e) => {
+            Err(e) if does_not_parse(&e) => {
                 log::warn!("enrolment for {} starts from nothing: {:#}", user, e);
                 Ok(None)
             }
-            loaded => loaded,
+            opened => opened,
         }
+    }
+
+    /// Start from the set a crash may have left in the clear beside the sealed
+    /// one, or from nothing. It is sealed when the enrolment saves, not
+    /// before: that would replace the sealed one.
+    fn start_without_the_sealed_set(
+        &self,
+        user: &str,
+        e: &anyhow::Error,
+    ) -> Result<Option<UserTemplates>> {
+        log::warn!("enrolment for {} leaves the sealed set: {:#}", user, e);
+        self.start_over(user, true);
+        self.read_in_the_clear(user, &self.path_for(user)?)
+    }
+
+    /// The tool refused the user's sealed set with `e`: not the set's fault
+    /// when this machine cannot open a fresh test value either.
+    fn check_test_value_opens(&self, user: &str, e: &anyhow::Error) -> Result<()> {
+        if let Sealing::Plain(why) = (self.probe)() {
+            // Only logged: it may say to re-enrol, which just failed.
+            log::warn!("enrolment for {}: {:#}", user, e);
+            bail!("templates for {} are kept, because this machine cannot open a freshly sealed test value either ({}); try again later", user, why);
+        }
+        Ok(())
     }
 
     /// Users with templates on disk (sealed or plain): the accounts allowed
