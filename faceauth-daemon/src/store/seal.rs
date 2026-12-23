@@ -105,15 +105,15 @@ fn creds_failure(args: &[&str], out: &std::process::Output) -> anyhow::Error {
     .context(kind)
 }
 
-/// Whether a failed unseal says anything about the blob. Enrolment sets a
-/// blob aside and starts fresh only on a definitive failure; a passing
-/// condition (the TPM busy or unreachable, the tool timed out or could not
-/// start, the sandbox refusing the device) must not discard a good set of
-/// templates and the calibration in it.
+/// Whether a failed seal or unseal says anything about the blob or is a
+/// passing condition. Enrolment sets a blob aside and starts fresh only on a
+/// definitive failure; a passing condition (the TPM busy or unreachable, the
+/// tool timed out or could not start, the sandbox refusing the device) must
+/// not discard a good set of templates and the calibration in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnsealFailure {
-    /// The tool ran, read the blob, and refused it: corrupt, sealed under
-    /// another key, or bound to another name.
+    /// The tool ran and refused. On an unseal the blob is corrupt, sealed
+    /// under another key, or bound to another name.
     Definitive,
     /// The tool did not get as far as a verdict.
     Transient,

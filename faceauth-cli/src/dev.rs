@@ -8,7 +8,7 @@
 //! bound to the IR sensor it probed like the daemon's own enrolment (H5),
 //! and still must not exist in the package.
 
-use super::args::values_given;
+use super::args::{number, values_given};
 use super::*;
 use faceauth_camera::calib::{self, metering_window, Exposure, Window};
 use faceauth_camera::unpack::{bayer_reduce, BayerOrder};
@@ -115,7 +115,7 @@ fn run(argv: &[&str]) -> Result<()> {
                 PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
             let user = user_arg(rest)?;
             let seconds = seconds_arg(rest, 20.0)?;
-            let threshold: f32 = opt(rest, "--threshold").unwrap_or("0.70").parse()?;
+            let threshold: f32 = number_arg(rest, "--threshold", 0.70, "a number")?;
             println!("Pose sweep for {}: {} s. Follow the cues; move slowly and keep your eyes on the screen.", user, seconds as u32);
             // Cues on a timer while the daemon records: five equal phases.
             let cues = [
@@ -250,7 +250,7 @@ fn run(argv: &[&str]) -> Result<()> {
             let socket =
                 PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
             let user = user_arg(rest)?;
-            let rounds: usize = opt(rest, "--rounds").unwrap_or("8").parse()?;
+            let rounds: usize = number_arg(rest, "--rounds", 8, "a whole number")?;
             let seconds = seconds_arg(rest, 3.0)?;
             println!("Pose readout for {}: {} rounds of {} s. Turn is yaw (negative left), pitch is nose_pitch (higher is chin down). Move and watch.", user, rounds, seconds);
             println!(
@@ -361,6 +361,15 @@ impl Loop {
     }
 }
 
+/// What `--seconds` takes in the tools that count whole seconds.
+const WHOLE_SECONDS: &str = "a whole number of seconds";
+
+/// The number after `--seconds`, in the tools that walk their options.
+fn whole_seconds(given: Option<&&str>) -> Result<u64> {
+    let given = given.ok_or_else(|| anyhow!("--seconds N"))?;
+    number("--seconds", given, WHOLE_SECONDS)
+}
+
 fn cam_test(rest: &[&str]) -> Result<()> {
     let mut seconds = 10u64;
     let mut led = "off";
@@ -370,13 +379,10 @@ fn cam_test(rest: &[&str]) -> Result<()> {
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match *a {
-            "--seconds" => seconds = it.next().ok_or_else(|| anyhow!("--seconds N"))?.parse()?,
+            "--seconds" => seconds = whole_seconds(it.next())?,
             "--exposure" => {
-                exposure = Some(
-                    it.next()
-                        .ok_or_else(|| anyhow!("--exposure LINES"))?
-                        .parse()?,
-                )
+                let given = it.next().ok_or_else(|| anyhow!("--exposure LINES"))?;
+                exposure = Some(number(a, given, "a whole number of lines")?);
             }
             "--led" => led = it.next().ok_or_else(|| anyhow!("--led on|off|alt"))?,
             "--snapshot" => {
@@ -670,7 +676,7 @@ fn engine_live(rest: &[&str]) -> Result<()> {
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match *a {
-            "--seconds" => seconds = it.next().ok_or_else(|| anyhow!("--seconds N"))?.parse()?,
+            "--seconds" => seconds = whole_seconds(it.next())?,
             "--led" => led = it.next().ok_or_else(|| anyhow!("--led on|off"))?,
             "--save" => {
                 save = Some(PathBuf::from(
@@ -878,8 +884,8 @@ fn enroll(rest: &[&str]) -> Result<()> {
     let store = dev_store(opt(rest, "--store").ok_or_else(|| anyhow!("--store DIR"))?)?;
     let user = user_arg(rest)?;
     let label = opt(rest, "--label").unwrap_or("enrol").to_string();
-    let seconds: u64 = opt(rest, "--seconds").unwrap_or("12").parse()?;
-    let count: usize = opt(rest, "--count").unwrap_or("10").parse()?;
+    let seconds: u64 = number_arg(rest, "--seconds", 12, WHOLE_SECONDS)?;
+    let count: usize = number_arg(rest, "--count", 10, "a whole number")?;
     let mut p = faceauth_engine::Pipeline::load(&dir)?;
     // The account and the camera the templates bind to, resolved before
     // the capture: the store requires both, so this path writes the same
@@ -945,7 +951,7 @@ fn verify(rest: &[&str]) -> Result<()> {
     let dir = models_dir(rest);
     let store = dev_store(opt(rest, "--store").ok_or_else(|| anyhow!("--store DIR"))?)?;
     let user = user_arg(rest)?;
-    let seconds: u64 = opt(rest, "--seconds").unwrap_or("5").parse()?;
+    let seconds: u64 = number_arg(rest, "--seconds", 5, WHOLE_SECONDS)?;
     let u = store
         .load(&user)?
         .ok_or_else(|| anyhow!("no templates for {}", user))?;
@@ -1014,7 +1020,7 @@ fn liveness_capture(rest: &[&str]) -> Result<()> {
     let dir = models_dir(rest);
     let label = opt(rest, "--label").unwrap_or("unlabelled").to_string();
     let save = PathBuf::from(opt(rest, "--save").ok_or_else(|| anyhow!("--save DIR"))?);
-    let seconds: u64 = opt(rest, "--seconds").unwrap_or("8").parse()?;
+    let seconds: u64 = number_arg(rest, "--seconds", 8, WHOLE_SECONDS)?;
     std::fs::create_dir_all(&save)?;
     let mut p = faceauth_engine::Pipeline::load(&dir)?;
     let g = faceauth_camera::ipu3::probe()?.ok_or_else(|| anyhow!("no IPU3 graph"))?;

@@ -2,7 +2,7 @@
 //! prove the capture crate on hardware; enrol, test, doctor follow.
 
 use anyhow::{anyhow, bail, Context, Result};
-use args::{command_line, finish, only_args, opt, seconds_arg, user_arg};
+use args::{command_line, finish, number_arg, only_args, opt, seconds_arg, user_arg};
 use cam::{cam_graph, cam_probe};
 use doctor::doctor;
 use enroll::{at_rest_note, enroll_guided};
@@ -30,7 +30,7 @@ fn usage() -> ! {
         "usage:\n  faceauth cam probe\n  faceauth cam graph\n  faceauth auth [--user NAME] [--socket PATH] [--consent] [--note TEXT]   (asks a running faceauthd; --consent = window + nod; the window shows this command, note included)\n  faceauth probe [--user NAME] [--socket PATH]     (one short look: is a face there, and is it likely you? the reply carries likely and the lock screen's cadence, never a score)
   faceauth enroll [--user NAME] [--label TEXT] [--start distance]   (root; the walk-through window, the same one Setup > Security > Face opens; --guided is accepted)
   faceauth enroll [--user NAME] [--label TEXT] --terminal [--poses up,down]   (root; the five looks from the terminal, no window)
-  faceauth enroll [--user NAME] [--label TEXT] --look [--seconds N] [--count N]   (root; one look of 4 to 20 s for 3 to 40 samples, no walk-through)
+  faceauth enroll [--user NAME] [--label TEXT] --look [--seconds N] [--count N]   (root; one look for 3 to 40 samples, within 4 to 20 s, no walk-through)
   faceauth enrol-control continue|redo|cancel [--user NAME]   (from the enrolment window)\n  faceauth templates delete [--user NAME]\n  faceauth models fetch [--manifest FILE] [--dir DIR]   (development: the omarchy-faceauth-models package ships the files)\n  faceauth doctor [--user NAME] [--json]\n  faceauth consent-answer [--user NAME] [--dismiss|--ack|--rearm|--passwordless MIN]   (from the consent window; stdin: token line, then password line)\n  faceauth calibrate [--user NAME] --guided              (root; the gesture and everyday rounds in the walk-through window, stored with the templates)\n  faceauth presence on|off [--user NAME] [--away-seconds N]   (root; rewrites the config, restarts the service; on keeps the saved away times unless --away-seconds is given)\n  faceauth presence away-time [--default never|SECONDS] [--secure SECONDS]   (root; one or both; saves the away times, the walk-away lock stays as it is)\n  faceauth presence obscured-lock [--default never|MIN] [--secure MIN]   (root; one or both; saves the obscured face lock times, the walk-away lock stays as it is)\n  faceauth presence mode [default|secure] [--user NAME]   (as the watched user; reads or switches the watch's mode until the next restart; prints {{\"presence\":{{\"mode\":..,\"watching\":..}}}})\n  faceauth presence [--user NAME]                  (the watch's mode and, for the watched user, its state)
   --socket PATH goes with every command here that asks the service, except doctor; the presence commands that write the config take --config FILE{}",
         dev_usage()
@@ -88,13 +88,11 @@ fn main() -> Result<()> {
                 return report_enrolled(&o);
             }
             let seconds = seconds_arg(rest, 12.0)?;
-            let count: usize = opt(rest, "--count")
-                .unwrap_or("10")
-                .parse()
-                .context("--count takes a whole number")?;
+            let count: usize = number_arg(rest, "--count", 10, "a whole number")?;
             println!(
-                "Enrolling {}: look at the camera and move your head a little over the next {} s.",
-                user, seconds as u32
+                "Enrolling {}: look at the camera and move your head a little, for up to {} s.",
+                user,
+                faceauth_daemon::server::look_seconds(seconds)
             );
             let o = faceauth_daemon::server::enroll(&socket, &user, label, seconds, count, None)?;
             report_enrolled(&o)

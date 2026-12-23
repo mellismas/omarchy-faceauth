@@ -68,6 +68,24 @@ pub(super) fn seconds_arg(rest: &[&str], default: f32) -> Result<f32> {
         .ok_or_else(|| anyhow!("--seconds takes a number of seconds, not {:?}", given))
 }
 
+/// The number `given` for `key`. The error names the option, the `kind` of
+/// number it takes and what was given.
+pub(super) fn number<T: std::str::FromStr>(key: &str, given: &str, kind: &str) -> Result<T> {
+    given
+        .parse()
+        .map_err(|_| anyhow!("{} takes {}, not {:?}", key, kind, given))
+}
+
+/// The [`number`] after `key`, or `default` without one.
+pub(super) fn number_arg<T: std::str::FromStr>(
+    rest: &[&str],
+    key: &str,
+    default: T,
+    kind: &str,
+) -> Result<T> {
+    opt(rest, key).map_or(Ok(default), |given| number(key, given, kind))
+}
+
 /// Refuse any of `options` that is given without its value, each time it is
 /// given.
 #[cfg(feature = "dev-tools")]

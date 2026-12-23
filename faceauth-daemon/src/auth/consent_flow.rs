@@ -1061,6 +1061,14 @@ mod after_scan_tests {
             };
             assert_eq!((kept, o), (Some(g), matched()));
         }
+        // A camera or model error ends the request; it does not ask again.
+        let broken = Outcome::Error {
+            message: "no camera".into(),
+        };
+        let Next::Finish(None, o) = after(&mut r, None, broken.clone(), true) else {
+            panic!("an error goes to the verdict");
+        };
+        assert_eq!(o, broken);
         assert!(r.did.is_empty(), "{:?}", r.did);
     }
 
