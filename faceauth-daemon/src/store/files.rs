@@ -31,8 +31,8 @@ fn fingerprint(p: &Path) -> Result<Fingerprint> {
 
 pub struct Store {
     dir: PathBuf,
-    /// Fixed at open, except that a store which failed its probe re-tries
-    /// once before it would otherwise write plaintext over a sealed file.
+    /// Decided at open. A store that could not seal then asks again before
+    /// an enrolment, and before it would refuse to write a sealed set.
     sealing: Mutex<Sealing>,
     /// How to re-probe sealing (tests inject one that stays plain).
     probe: fn() -> Sealing,
@@ -53,11 +53,14 @@ pub struct Store {
 impl Store {
     /// Open the store, detecting whether this machine can seal.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with(dir, Sealing::detect())
+        Self::open_with_probe(dir, Sealing::detect(), Sealing::detect)
     }
 
+    /// A store told whether it seals. It never asks this machine's TPM.
     pub fn open_with(dir: impl AsRef<Path>, sealing: Sealing) -> Result<Self> {
-        Self::open_with_probe(dir, sealing, Sealing::detect)
+        Self::open_with_probe(dir, sealing, || {
+            Sealing::Plain("this store does not ask the TPM".into())
+        })
     }
 
     pub fn open_with_probe(
@@ -264,18 +267,12 @@ impl Store {
         let sealed_path = self.sealed_path_for(&t.user)?;
         let plain_path = self.path_for(&t.user)?;
         let mut sealing = self.sealing();
-        if let (Sealing::Plain(why), true) = (&sealing, sealed_path.exists()) {
-            // Sealed templates exist and this process could not seal at
-            // start: give the TPM one more chance, then refuse rather than
-            // downgrade a sealed store to plaintext.
-            let again = (self.probe)();
-            if again == Sealing::Tpm {
-                log::info!("sealing available again (was: {})", why);
-                if let Ok(mut s) = self.sealing.lock() {
-                    *s = Sealing::Tpm;
-                }
-                sealing = Sealing::Tpm;
-            } else {
+        if sealed_path.exists() {
+            // Sealed templates exist: give a TPM that could not seal at
+            // start one more chance, then refuse rather than downgrade a
+            // sealed store to plaintext.
+            sealing = self.sealing_now();
+            if let Sealing::Plain(why) = &sealing {
                 bail!("templates for {} are sealed and this daemon cannot seal ({}); refusing to write them in plaintext", t.user, why);
             }
         }
@@ -398,13 +395,30 @@ impl Store {
         self.set_aside_unreadable(user)
     }
 
+    /// Whether this store can seal at this moment. A TPM that failed when the
+    /// daemon started may work by now, so a store that could not seal asks
+    /// again; one that can is not asked.
+    fn sealing_now(&self) -> Sealing {
+        let Sealing::Plain(was) = self.sealing() else {
+            return Sealing::Tpm;
+        };
+        let now = (self.probe)();
+        if now == Sealing::Tpm {
+            log::info!("sealing available again (was: {})", was);
+            if let Ok(mut s) = self.sealing.lock() {
+                *s = Sealing::Tpm;
+            }
+        }
+        now
+    }
+
     /// May a fresh set be written for this user? Not when sealed templates
     /// exist and this store cannot seal: writing plaintext beside them, or
     /// after setting them aside, would be the downgrade sticky sealing
     /// refuses. Delete the templates first, deliberately (F2).
     pub fn check_can_replace(&self, user: &str) -> Result<()> {
-        if let (Sealing::Plain(why), true) = (self.sealing(), self.is_sealed(user)) {
-            bail!("templates for {} are sealed and this daemon cannot seal ({}); enrolment refused rather than downgrade them to plaintext. Delete them first if that is intended", user, why);
+        if let (Sealing::Plain(why), true) = (self.sealing_now(), self.is_sealed(user)) {
+            bail!("templates for {} are sealed and this daemon cannot seal ({}); enrolment refused rather than downgrade them to plaintext. Try again later; delete them only if this machine will never seal again", user, why);
         }
         Ok(())
     }
