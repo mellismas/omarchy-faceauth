@@ -346,6 +346,46 @@ mod rearm_tests {
         st
     }
 
+    /// The attention wait with the session unlocked, no card to re-send and
+    /// no sleep between looks.
+    fn wait_unlocked(
+        look: &mut dyn FnMut(bool) -> Result<Observation>,
+        st: &ConsentState,
+        user: &str,
+        gate: RearmGate,
+        lost_after: Option<Duration>,
+        seen: &std::cell::Cell<Instant>,
+    ) -> Option<Round> {
+        attention_wait(
+            look,
+            st,
+            user,
+            &|| false,
+            &|| {},
+            gate,
+            lost_after,
+            seen,
+            Duration::ZERO,
+        )
+    }
+
+    /// A 30 s hold for a user last seen 21 s ago, on a 20 s away time.
+    fn hold_past_away(
+        look: &mut dyn FnMut(bool) -> Result<Observation>,
+        st: &ConsentState,
+        user: &str,
+    ) -> Option<Round> {
+        hold_wait(
+            look,
+            st,
+            user,
+            Instant::now() + Duration::from_secs(30),
+            &ago(21),
+            Some(Duration::from_secs(20)),
+            Duration::ZERO,
+        )
+    }
+
     /// A2: a round driven past its first timeout with an attentive face
     /// opens no second nod window until a re-arm answer arrives.
     #[test]
@@ -401,16 +441,13 @@ mod rearm_tests {
                 obs(true, true, identify.then_some(true))
             })
         };
-        let r = attention_wait(
+        let r = wait_unlocked(
             &mut look,
             &st,
             user,
-            &|| false,
-            &|| {},
             RearmGate::new(true, PresenceMode::Default),
             Some(Duration::from_secs(20)),
             &fresh(),
-            Duration::ZERO,
         );
         assert!(r.is_none());
         assert!(
@@ -447,16 +484,13 @@ mod rearm_tests {
         let user = "rearm-gone-test";
         let st = live(user);
         let mut look = |identify: bool| Ok(obs(true, true, identify.then_some(false)));
-        let r = attention_wait(
+        let r = wait_unlocked(
             &mut look,
             &st,
             user,
-            &|| false,
-            &|| {},
             RearmGate::new(false, PresenceMode::Secure),
             Some(Duration::ZERO),
             &fresh(),
-            Duration::ZERO,
         );
         assert!(matches!(r, Some(Round::FaceLost)));
     }
@@ -479,16 +513,13 @@ mod rearm_tests {
             Ok(obs(true, true, identify.then_some(false)))
         };
         let seen = ago(21);
-        let r = attention_wait(
+        let r = wait_unlocked(
             &mut look,
             &st,
             user,
-            &|| false,
-            &|| {},
             RearmGate::new(false, PresenceMode::Default),
             Some(Duration::from_secs(20)),
             &seen,
-            Duration::ZERO,
         );
         assert!(matches!(r, Some(Round::FaceLost)), "the stranger is nobody");
         assert_eq!(n, 1, "one look past the away time");
@@ -517,16 +548,13 @@ mod rearm_tests {
             Ok(obs(true, false, identify.then_some(true)))
         };
         let seen = ago(21);
-        let r = attention_wait(
+        let r = wait_unlocked(
             &mut look,
             &st,
             user,
-            &|| false,
-            &|| {},
             RearmGate::new(true, PresenceMode::Default),
             Some(Duration::from_secs(20)),
             &seen,
-            Duration::ZERO,
         );
         assert!(r.is_none(), "the answer ends the wait, not the clock");
         assert!(seen.get().elapsed() < Duration::from_secs(1));
@@ -544,16 +572,13 @@ mod rearm_tests {
             assert!(n < 10, "the wait never ended");
             Ok(obs(true, true, None))
         };
-        let r = attention_wait(
+        let r = wait_unlocked(
             &mut look,
             &st,
             user,
-            &|| false,
-            &|| {},
             RearmGate::new(false, PresenceMode::Secure),
             Some(Duration::from_secs(20)),
             &ago(21),
-            Duration::ZERO,
         );
         assert!(matches!(r, Some(Round::FaceLost)));
     }
@@ -570,15 +595,7 @@ mod rearm_tests {
             n += 1;
             Ok(obs(true, true, identify.then_some(false)))
         };
-        let r = hold_wait(
-            &mut look,
-            &st,
-            user,
-            Instant::now() + Duration::from_secs(30),
-            &ago(21),
-            Some(Duration::from_secs(20)),
-            Duration::ZERO,
-        );
+        let r = hold_past_away(&mut look, &st, user);
         assert!(matches!(r, Some(Round::FaceLost)));
         assert_eq!(n, 1, "one look past the away time");
     }
@@ -629,15 +646,7 @@ mod rearm_tests {
         assert!(r.is_none());
         assert_eq!(n.get(), 0);
         st.push_answer(user, Answer::Dismiss);
-        let r = hold_wait(
-            &mut look,
-            &st,
-            user,
-            Instant::now() + Duration::from_secs(30),
-            &ago(21),
-            Some(Duration::from_secs(20)),
-            Duration::ZERO,
-        );
+        let r = hold_past_away(&mut look, &st, user);
         assert!(r.is_none(), "the answer ends the hold before any look");
         assert_eq!(n.get(), 0);
     }
