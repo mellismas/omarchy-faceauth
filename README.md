@@ -275,20 +275,20 @@ consent line at the top of `polkit-1`. Removal is
 templates unless told to keep them.
 
 ```
-faceauth doctor [--json]
+faceauth doctor [--user NAME] [--json]
 faceauth enroll [--user NAME] [--label TEXT] [--start distance]      the walk-through window (default)
 faceauth enroll [--user NAME] [--label TEXT] --terminal [--poses up,down]
-faceauth enroll [--user NAME] [--label TEXT] --look [--seconds N] [--count N]   one look, no walk-through
+faceauth enroll [--user NAME] [--label TEXT] --look [--seconds N] [--count N]   one look of 4 to 20 s for 3 to 40 samples, no walk-through
 faceauth calibrate [--user NAME] --guided
 faceauth auth [--user NAME] [--socket PATH] [--consent] [--note TEXT]
 faceauth probe [--user NAME]                   one short look: is a face there, and is it likely you?
 faceauth templates delete [--user NAME]
 faceauth presence on|off [--user NAME] [--away-seconds N]
-faceauth presence away-time [--default never|SECONDS] [--secure SECONDS]
+faceauth presence away-time [--default never|SECONDS] [--secure SECONDS]   one or both
+faceauth presence obscured-lock [--default never|MIN] [--secure MIN]       one or both
 faceauth presence mode [default|secure]        read or switch the walk-away mode until the next restart
 faceauth presence                              the watch's current state
-faceauth cam probe | cam graph | cam test | engine inspect|test|live | liveness capture | verify
-                                               hardware bring-up tools; they ship, and they need root for the camera
+faceauth cam probe | cam graph                 hardware checks; probe needs root to reach the IR camera
 ```
 
 `faceauth doctor` reports one row per part: the cameras and their access

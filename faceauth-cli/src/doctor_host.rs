@@ -2,7 +2,6 @@
 //! node, the udev tags, and the PAM stacks. They read sysfs, the udev
 //! database and the PAM files directly, without asking the daemon.
 
-use super::libc_geteuid;
 #[cfg(test)]
 use anyhow::anyhow;
 use std::path::Path;
@@ -67,7 +66,7 @@ pub(super) fn ir_node_verdict(
 ) -> (&'static str, String) {
     let root_only = uid == 0 && gid == 0 && mode & 0o077 == 0;
     let uaccess = current_tags.iter().any(|t| t == "uaccess");
-    let running_as_root = unsafe { libc_geteuid() } == 0;
+    let running_as_root = nix::unistd::geteuid().is_root();
     let mut notes = Vec::new();
     if !root_only {
         notes.push(format!("mode {:04o} uid {} gid {} (want root:root 0600: the udev rule 72-faceauth-ir.rules is missing or not applied)", mode, uid, gid));
