@@ -61,8 +61,6 @@ impl Authenticator {
         })
     }
 
-    /// One cheap look for the lock screen while its panel is blank: is anyone
-    /// there? About half a second of camera, detection only, no identity.
     /// A pose sweep: score every frame for `seconds` against the user's
     /// templates and record the head pose with it, so the curve of how the
     /// match falls off with yaw and pitch can be measured, and measured
@@ -81,7 +79,7 @@ impl Authenticator {
                 i.set(true)?;
             }
             let device = cap.identity.clone();
-            let deadline = Duration::from_secs_f32(seconds.clamp(3.0, 60.0));
+            let deadline = Duration::from_secs_f32(crate::server::sweep_seconds(seconds));
             let mut frames = Vec::new();
             while t0.elapsed() < deadline {
                 let Some(img) = cap.next(Duration::from_secs(2))? else {

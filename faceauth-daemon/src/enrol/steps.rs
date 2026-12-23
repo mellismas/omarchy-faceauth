@@ -154,6 +154,9 @@ pub enum Step {
     Round(usize),
 }
 
+/// The names `--start` takes, as help lists them.
+pub(super) const STARTS: [&str; 6] = ["welcome", "distance", "range", "path", "hold", "gestures"];
+
 impl Step {
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -357,6 +360,9 @@ mod tests {
             Step::Round(11),
             "a first enrolment runs every round"
         );
+        for name in STARTS {
+            assert!(Step::from_start(Some(name)).is_some(), "{}", name);
+        }
         assert_eq!(
             Step::from_start(Some("bridge")),
             Some(Step::Bridge),

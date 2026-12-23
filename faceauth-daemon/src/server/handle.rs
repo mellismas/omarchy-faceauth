@@ -121,6 +121,12 @@ pub fn look_seconds(asked: f32) -> f32 {
     asked.clamp(4.0, 20.0)
 }
 
+/// How long a pose sweep takes, whatever was asked for.
+#[cfg(feature = "dev-tools")]
+pub fn sweep_seconds(asked: f32) -> f32 {
+    asked.clamp(3.0, 60.0)
+}
+
 pub(super) fn handle(
     mut stream: UnixStream,
     auth: &Mutex<Authenticator>,

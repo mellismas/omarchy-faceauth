@@ -660,10 +660,13 @@ mod tests {
 
         // A good set that is not this account's, or not this format, stays.
         std::fs::copy(&plain, store.path_for("bob").unwrap()).unwrap();
-        assert!(store.open_for_enrolment("bob").is_err(), "alice's set");
+        let refused = |user| store.open_for_enrolment(user).unwrap_err().to_string();
+        let e = refused("bob");
+        assert!(e.ends_with("move the file away before enrolling"), "{}", e);
         set.version += 1;
         std::fs::write(&plain, serde_json::to_vec(&set).unwrap()).unwrap();
-        assert!(store.open_for_enrolment("alice").is_err(), "a later format");
+        let e = refused("alice");
+        assert!(e.contains("format 2") && e.contains("before enrolling"));
 
         // The same when the sealed set beside it does not open either.
         let mut store = Store::open_with_probe(&dir, Sealing::Tpm, || Sealing::Tpm).unwrap();

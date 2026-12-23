@@ -188,7 +188,7 @@ impl Store {
         let t: UserTemplates = serde_json::from_str(text).with_context(not_a_set)?;
         if t.version != FORMAT_VERSION {
             bail!(
-                "{}: template format {} (this build reads {})",
+                "{}: template format {} (this build reads {}); move it away, or run `faceauth templates delete`, before enrolling",
                 p.display(),
                 t.version,
                 FORMAT_VERSION
@@ -196,7 +196,7 @@ impl Store {
         }
         if t.user != user {
             bail!(
-                "{}: templates are for {:?}, not {:?}",
+                "{}: templates are for {:?}, not {:?}; move the file away before enrolling",
                 p.display(),
                 t.user,
                 user

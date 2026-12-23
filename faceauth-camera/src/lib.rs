@@ -8,8 +8,9 @@
 //!
 //! The exposure and colour loops live in [`calib`] and touch no device: each
 //! works out the next setting from the frame and what it kept from earlier
-//! ones. [`Camera`] applies it through V4L2 controls, and the IR illuminator
-//! is a control on the IR sensor ([`Illuminator`]).
+//! ones. [`Camera`] sets the exposure through V4L2 controls; the colour gains
+//! are applied to the pixels in [`calib`]. The IR illuminator is a control on
+//! the IR sensor ([`Illuminator`]).
 
 pub mod calib;
 pub mod frames;

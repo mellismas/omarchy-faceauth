@@ -28,6 +28,8 @@ pub use client::{
     delete_templates, enrol_control, enrol_session, enroll, ping, presence_mode, probe, send,
 };
 pub use handle::look_seconds;
+#[cfg(feature = "dev-tools")]
+pub use handle::sweep_seconds;
 pub use locality::Locality;
 pub use serve::serve;
 

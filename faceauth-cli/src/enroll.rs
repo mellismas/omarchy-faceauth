@@ -95,6 +95,9 @@ pub(super) fn enroll_guided(
             }
         }
     }
+    if total == 0 {
+        bail!("no look was read, so nothing was saved");
+    }
     println!("\nSaved: {} templates in all.", total);
     Ok(())
 }
