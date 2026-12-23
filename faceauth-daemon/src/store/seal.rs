@@ -417,6 +417,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir2);
     }
 
+    /// A store opened while the TPM was failing, which works by now. Its
+    /// credential tool hands back what it is given.
+    fn recovered(dir: &Path) -> Store {
+        let failed = Sealing::Plain("TPM probe failed: No locks available".into());
+        let mut store = Store::open_with_probe(dir, failed, || Sealing::Tpm).unwrap();
+        store.creds_bin = script(dir, "creds-echo.sh", "cat");
+        store
+    }
+
+    /// One template for alice.
+    fn alice_set() -> UserTemplates {
+        let mut set = UserTemplates::new("alice", 1000, "glintr100");
+        set.templates.push(tmpl(vec![1.0, 0.0], 1, CAM));
+        set
+    }
+
     /// A daemon that started while the TPM was failing is not stuck with that
     /// answer: enrolment asks again, so a sealed set can be added to and a new
     /// one is sealed, without a restart.
@@ -424,27 +440,14 @@ mod tests {
     fn enrolment_seals_again_once_the_tpm_works() {
         let dir = temp("openenrol-recovered");
         let _ = std::fs::remove_dir_all(&dir);
-        let mut store = Store::open_with_probe(
-            &dir,
-            Sealing::Plain("TPM probe failed: No locks available".into()),
-            || Sealing::Tpm,
-        )
-        .unwrap();
-        store.creds_bin = script(&dir, "creds-echo.sh", "cat");
-        let mut set = UserTemplates::new("alice", 1000, "glintr100");
-        set.templates.push(tmpl(vec![1.0, 0.0], 1, CAM));
+        let store = recovered(&dir);
+        let mut set = alice_set();
         let sealed = store.sealed_path_for("alice").unwrap();
         std::fs::write(&sealed, serde_json::to_vec(&set).unwrap()).unwrap();
         let opened = store.open_for_enrolment("alice").unwrap();
         assert_eq!(opened.map(|t| t.templates.len()), Some(1));
 
-        let mut store = Store::open_with_probe(
-            &dir,
-            Sealing::Plain("TPM probe failed: No locks available".into()),
-            || Sealing::Tpm,
-        )
-        .unwrap();
-        store.creds_bin = script(&dir, "creds-echo.sh", "cat");
+        let store = recovered(&dir);
         assert!(store.open_for_enrolment("bob").unwrap().is_none());
         set.user = "bob".into();
         let saved = store.save(&set).unwrap();
@@ -462,9 +465,7 @@ mod tests {
         static ASKED: AtomicUsize = AtomicUsize::new(0);
         let dir = temp("reseal");
         let _ = std::fs::remove_dir_all(&dir);
-        let failing = || Sealing::Plain("TPM probe failed: No locks available".into());
-        let mut set = UserTemplates::new("alice", 1000, "glintr100");
-        set.templates.push(tmpl(vec![1.0, 0.0], 1, CAM));
+        let set = alice_set();
         let count = |s: &Store| s.load("alice").unwrap().unwrap().templates.len();
         let until = |what: &str, done: &dyn Fn() -> bool| {
             let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -474,7 +475,7 @@ mod tests {
             }
         };
 
-        let store = Store::open_with_probe(&dir, failing(), || {
+        let store = Store::open_with_probe(&dir, Sealing::Plain("failing".into()), || {
             ASKED.fetch_add(1, SeqCst);
             Sealing::Plain("still failing".into())
         })
@@ -489,8 +490,7 @@ mod tests {
         assert_eq!(ASKED.load(SeqCst), 1, "one question, however many loads");
         assert!(plain.exists());
 
-        let mut store = Store::open_with_probe(&dir, failing(), || Sealing::Tpm).unwrap();
-        store.creds_bin = script(&dir, "creds-echo.sh", "cat");
+        let store = recovered(&dir);
         assert_eq!(count(&store), 1, "the load that asks still answers");
         until("the TPM's answer never came", &|| {
             store.sealing() == Sealing::Tpm
@@ -508,8 +508,7 @@ mod tests {
         let dir = temp("reseal-bad");
         let _ = std::fs::remove_dir_all(&dir);
         let mut store = Store::open_with(&dir, Sealing::Plain("test".into())).unwrap();
-        let mut set = UserTemplates::new("alice", 1000, "glintr100");
-        set.templates.push(tmpl(vec![1.0, 0.0], 1, CAM));
+        let set = alice_set();
         let plain = store.save(&set).unwrap();
         for open in [
             "echo 'No locks available' >&2; exit 1",
