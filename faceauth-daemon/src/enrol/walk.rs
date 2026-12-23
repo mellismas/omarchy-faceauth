@@ -140,12 +140,11 @@ pub fn run(a: &mut Authenticator, user: &str, start: &Start) -> Outcome {
 fn set_to_add_to(store: &Store, user: &str, uid: u32, step: Step) -> Result<UserTemplates> {
     // The store's one enrolment opener: a set the TPM could not open in
     // time stays where it is and the session fails instead (F2).
-    let opened = store.open_for_enrolment(user)?;
-    let unopened = opened.is_none() && store.is_sealed(user);
-    let u = opened
+    let u = store
+        .open_for_enrolment(user)?
         .unwrap_or_else(|| UserTemplates::new(user, uid, faceauth_engine::embed::AURAFACE_FILE));
     if step == Step::Bridge && u.templates.is_empty() {
-        if unopened {
+        if store.is_starting_over(user) {
             bail!(
                 "the saved face for {} did not open; try again, and re-enrol if it still fails",
                 user

@@ -510,7 +510,7 @@ impl Store {
     /// name throughout.
     fn put_in_place(&self, user: &str, new: &Path, target: &Path) -> Result<()> {
         let sealed = self.sealed_path_for(user)?;
-        let unopened = self.starting_over().contains(user) && sealed.exists();
+        let unopened = self.is_starting_over(user) && sealed.exists();
         let aside = self
             .dir
             .join(format!("{}.cred.unreadable-{}", user, now_secs()));
@@ -532,6 +532,12 @@ impl Store {
 
     fn starting_over(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
         self.starting_over.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Did the last enrolment opened for `user` leave a sealed set that did
+    /// not open?
+    pub fn is_starting_over(&self, user: &str) -> bool {
+        self.starting_over().contains(user)
     }
 
     fn start_over(&self, user: &str, yes: bool) {
@@ -856,7 +862,7 @@ mod tests {
         }
         let dir = temp("cacheuid");
         let _ = std::fs::remove_dir_all(&dir);
-        let store = Store::open_with(&dir, Sealing::Plain("test".into()))
+        let store = Store::open_with_probe(&dir, Sealing::Tpm, || Sealing::Tpm)
             .unwrap()
             .without_creds()
             .with_uid_resolver(resolver);
@@ -882,6 +888,8 @@ mod tests {
             store.load("alice").unwrap().is_none(),
             "the same name on another uid is not enrolled, cache or no cache"
         );
+        assert!(store.open_for_enrolment("alice").unwrap().is_none());
+        assert!(!store.is_starting_over("alice"), "the set did open");
         let _ = std::fs::remove_dir_all(dir);
     }
 
