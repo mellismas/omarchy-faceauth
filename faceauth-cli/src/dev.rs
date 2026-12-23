@@ -142,8 +142,7 @@ fn run(argv: &[&str]) -> Result<()> {
                 elapsed_ms,
             } = &o
             else {
-                println!("{}", serde_json::to_string(&o)?);
-                return Ok(());
+                return no_sweep(&o);
             };
             if let Some(path) = opt(rest, "--log") {
                 use std::io::Write as _;
@@ -260,8 +259,7 @@ fn run(argv: &[&str]) -> Result<()> {
             for r in 1..=rounds {
                 let o = faceauth_daemon::server::sweep(&socket, &user, seconds)?;
                 let faceauth_daemon::auth::Outcome::Sweep { frames, .. } = &o else {
-                    println!("{}", serde_json::to_string(&o)?);
-                    continue;
+                    return no_sweep(&o);
                 };
                 if frames.is_empty() {
                     println!("{:>5} {:>7}", r, "no face");
@@ -315,6 +313,14 @@ fn threshold_arg(rest: &[&str]) -> Result<f32> {
         .ok()
         .filter(|t| (-1.0..=1.0).contains(t))
         .ok_or_else(|| anyhow!("--threshold takes a number from -1 to 1, not {:?}", given))
+}
+
+/// Fail with the service's answer to a sweep, when it is not a sweep.
+fn no_sweep(o: &faceauth_daemon::auth::Outcome) -> Result<()> {
+    if let faceauth_daemon::auth::Outcome::Error { message } = o {
+        bail!("sweep failed: {}", message);
+    }
+    bail!("sweep failed: {}", serde_json::to_string(o)?)
 }
 
 /// The mean, lowest and highest score of a sweep's bin, and the percentage

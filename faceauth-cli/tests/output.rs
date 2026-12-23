@@ -404,6 +404,18 @@ fn an_argument_a_command_does_not_take_is_refused_and_changes_nothing() {
     assert!(!models.exists());
 }
 
+/// A word the window's control does not know is refused before the service is
+/// asked, and a flag is not taken for the word.
+#[test]
+fn the_window_control_needs_its_word_first() {
+    let own = ["--user", "mike", "--socket", "/nonexistent/s"];
+    for word in [&[][..], &["again"]] {
+        let run = faceauth(&[&["enrol-control"], word, &own].concat());
+        let error = "Error: enrol-control takes continue, redo or cancel first\n";
+        run.is(1, "", error);
+    }
+}
+
 /// An option given twice, one that belongs to another form of `enroll`, or a
 /// second answer to the approval window is refused too: it would be dropped.
 #[test]
@@ -487,6 +499,17 @@ fn a_value_enroll_cannot_use_is_refused() {
         let exposure = "Error: --exposure takes a whole number of lines, not \"long\"\n";
         faceauth(&["cam", "test", "--exposure", "long"]).is(1, "", exposure);
     }
+    // Nobody is told to follow a window that will not open.
+    let steps = if cfg!(feature = "dev-tools") {
+        "gestures, record"
+    } else {
+        "gestures"
+    };
+    let error = format!(
+        "unknown start step \"chin\": --start takes any of welcome, distance, range, path, hold, {}",
+        steps
+    );
+    refused(&["enroll", "--start", "chin"], &error);
     for (list, pose) in [("upp", "upp"), ("up,Down", "Down"), ("", "")] {
         let error = format!(
             "unknown pose {:?}: --poses takes any of centre, left, right, up, down",
@@ -617,4 +640,24 @@ fn the_sweep_prints_a_table_per_angle() {
             "     0      2  0.500  0.625  100%",
         ]
     );
+}
+
+/// Without a sweep there is no table, and no success: the service's own words
+/// say why.
+#[cfg(feature = "dev-tools")]
+#[test]
+fn a_sweep_or_a_pose_readout_the_service_refuses_fails() {
+    for command in ["sweep", "pose"] {
+        for (reply, why) in [
+            (json!({ "result": "error", "message": "busy" }), "busy"),
+            (
+                json!({ "result": "not_enrolled" }),
+                "{\"result\":\"not_enrolled\"}",
+            ),
+        ] {
+            let (_, run) = asked(&[command], reply);
+            assert_eq!(run.stderr, format!("Error: sweep failed: {}\n", why));
+            assert_eq!(run.code, Some(1), "{}", command);
+        }
+    }
 }

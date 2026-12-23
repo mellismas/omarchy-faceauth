@@ -106,12 +106,7 @@ fn main() -> Result<()> {
             only_args(rest, &["--manifest", "--dir"], &[]).and_then(|()| models_fetch(rest))
         }
         ["doctor", rest @ ..] => doctor(rest),
-        ["enrol-control", word, rest @ ..] => {
-            // From the enrolment window: continue, redo or cancel.
-            let (socket, user) = socket_and_user(rest, &[], &[])?;
-            let o = faceauth_daemon::server::enrol_control(&socket, &user, word)?;
-            finish(&o)
-        }
+        ["enrol-control", rest @ ..] => enrol_control(rest),
         ["probe", rest @ ..] => {
             let (socket, user) = socket_and_user(rest, &[], &[])?;
             let o = faceauth_daemon::server::probe(&socket, &user, Duration::from_secs(5))?;
@@ -299,7 +294,7 @@ fn socket_and_user(
 }
 
 /// `enroll` has three forms; an option of another form would be dropped, so
-/// it is refused.
+/// it is refused, and so is a `--start` that names no step.
 fn enroll_args(rest: &[&str]) -> Result<(PathBuf, String)> {
     let options = ["--label", "--poses", "--start", "--seconds", "--count"];
     let found = socket_and_user(rest, &options, &["--guided", "--terminal", "--look"])?;
@@ -321,7 +316,20 @@ fn enroll_args(rest: &[&str]) -> Result<(PathBuf, String)> {
     if let Some(other) = all.iter().find(|o| rest.contains(o) && !own.contains(o)) {
         bail!("{} does not go with this form of enroll", other);
     }
-    Ok(found)
+    faceauth_daemon::enrol::Step::from_start(opt(rest, "--start"))
+        .map(|_| found)
+        .map_err(|e| anyhow!(e))
+}
+
+/// From the enrolment window: its word, then `--socket` and `--user`.
+fn enrol_control(args: &[&str]) -> Result<()> {
+    let [word @ ("continue" | "redo" | "cancel"), rest @ ..] = args else {
+        bail!("enrol-control takes continue, redo or cancel first");
+    };
+    let (socket, user) = socket_and_user(rest, &[], &[])?;
+    finish(&faceauth_daemon::server::enrol_control(
+        &socket, &user, word,
+    )?)
 }
 
 /// `consent-answer` gives one answer; a second one would be dropped, so it is

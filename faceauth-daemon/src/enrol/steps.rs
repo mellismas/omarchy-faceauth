@@ -154,17 +154,17 @@ pub enum Step {
     Round(usize),
 }
 
-/// The names `--start` takes. A development build also takes `record`.
-const STARTS: [&str; 6] = ["welcome", "distance", "range", "path", "hold", "gestures"];
-
-/// The error for a `--start` that names no step.
-pub(super) fn unknown_start(asked: &str) -> String {
-    format!(
-        "unknown start step {:?}: --start takes any of {}",
-        asked,
-        STARTS.join(", ")
-    )
-}
+/// The names `--start` takes.
+const STARTS: &[&str] = &[
+    "welcome",
+    "distance",
+    "range",
+    "path",
+    "hold",
+    "gestures",
+    #[cfg(feature = "dev-tools")]
+    "record",
+];
 
 impl Step {
     pub(super) fn name(self) -> &'static str {
@@ -206,9 +206,9 @@ impl Step {
         })
     }
 
-    /// The step a session begins at; `None` for a name that is no step.
-    pub fn from_start(name: Option<&str>) -> Option<Step> {
-        Some(match name.unwrap_or("welcome") {
+    /// The step a session begins at, or the error for a name that is no step.
+    pub fn from_start(name: Option<&str>) -> Result<Step, String> {
+        Ok(match name.unwrap_or("welcome") {
             "welcome" => Step::Welcome,
             #[cfg(feature = "dev-tools")]
             "record" => Step::Record,
@@ -217,7 +217,13 @@ impl Step {
             "path" => Step::Path,
             "hold" => Step::Hold(0),
             "bridge" | "gestures" => Step::Bridge,
-            _ => return None,
+            asked => {
+                return Err(format!(
+                    "unknown start step {:?}: --start takes any of {}",
+                    asked,
+                    STARTS.join(", ")
+                ))
+            }
         })
     }
 }
@@ -370,25 +376,31 @@ mod tests {
             "a first enrolment runs every round"
         );
         for name in STARTS {
-            assert!(Step::from_start(Some(name)).is_some(), "{}", name);
+            assert!(Step::from_start(Some(name)).is_ok(), "{}", name);
         }
+        let more = if cfg!(feature = "dev-tools") {
+            ", record"
+        } else {
+            ""
+        };
         assert_eq!(
-            unknown_start("chin"),
-            "unknown start step \"chin\": --start takes any of welcome, distance, range, path, hold, gestures"
+            Step::from_start(Some("chin")),
+            Err(format!("unknown start step \"chin\": --start takes any of welcome, distance, range, path, hold, gestures{more}")),
+            "a step that does not exist starts nothing"
         );
         assert_eq!(
             Step::from_start(Some("bridge")),
-            Some(Step::Bridge),
+            Ok(Step::Bridge),
             "Tune Gestures starts at the bridge"
         );
         assert_eq!(
             Step::from_start(Some("distance")),
-            Some(Step::Centre),
+            Ok(Step::Centre),
             "Add Look starts at the centre screen"
         );
         #[cfg(feature = "dev-tools")]
         {
-            assert_eq!(Step::from_start(Some("record")), Some(Step::Record));
+            assert_eq!(Step::from_start(Some("record")), Ok(Step::Record));
             assert_eq!(
                 Step::Record.next(),
                 None,
@@ -396,16 +408,10 @@ mod tests {
             );
         }
         #[cfg(not(feature = "dev-tools"))]
-        assert_eq!(
-            Step::from_start(Some("record")),
-            None,
+        assert!(
+            Step::from_start(Some("record")).is_err(),
             "without dev-tools there is no record mode"
         );
-        assert_eq!(Step::from_start(Some("welcome")), Some(Step::Welcome));
-        assert_eq!(
-            Step::from_start(Some("distence")),
-            None,
-            "a step that does not exist starts nothing"
-        );
+        assert_eq!(Step::from_start(Some("welcome")), Ok(Step::Welcome));
     }
 }
