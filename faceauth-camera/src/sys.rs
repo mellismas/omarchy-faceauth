@@ -15,7 +15,10 @@
 
 #![allow(non_camel_case_types)]
 
+use anyhow::{Context, Result};
 use nix::{ioctl_read, ioctl_readwrite, ioctl_write_ptr};
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
 
 pub const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
 pub const V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
@@ -374,9 +377,70 @@ ioctl_readwrite!(media_ioc_enum_entities, b'|', 1, media_entity_desc);
 ioctl_readwrite!(media_ioc_enum_links, b'|', 2, media_links_enum);
 ioctl_readwrite!(media_ioc_setup_link, b'|', 3, media_link_desc);
 
+/// Open a device node for the ioctls above, which need it readable and
+/// writable. The error names the path.
+pub(crate) fn open_node(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))
+}
+
+/// The entries of `dir` whose name starts with `prefix`, in name order. A
+/// folder that can't be read has none.
+pub(crate) fn dev_nodes(dir: &Path, prefix: &str) -> Vec<PathBuf> {
+    let mut nodes: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with(prefix))
+                        .unwrap_or(false)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    nodes.sort();
+    nodes
+}
+
 pub fn cstr(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+#[cfg(test)]
+mod node_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    /// Only names that start with the prefix, sorted as text (`media10`
+    /// before `media2`); a name that isn't UTF-8 is left out.
+    #[test]
+    fn dev_nodes_match_the_prefix_in_name_order() {
+        let dir = std::env::temp_dir().join(format!("faceauth-dev-nodes-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let names: [&[u8]; 6] = [
+            b"media10",
+            b"media0",
+            b"media2",
+            b"video0",
+            b"multimedia0",
+            b"media\xff",
+        ];
+        for name in names {
+            File::create(dir.join(OsStr::from_bytes(name))).unwrap();
+        }
+        let got = dev_nodes(&dir, "media");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, ["media0", "media10", "media2"].map(|n| dir.join(n)));
+        // The folder is gone now.
+        assert!(dev_nodes(&dir, "media").is_empty());
+    }
 }
 
 #[cfg(test)]
