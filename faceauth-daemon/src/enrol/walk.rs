@@ -17,7 +17,7 @@ use super::stream::{Start, Tick};
 use crate::auth::{Authenticator, Outcome};
 use crate::capture::IrCapture;
 use crate::store::{now_secs, Store, Template, UserTemplates, MAX_TEMPLATES};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use std::time::{Duration, Instant};
 
 const HOLD_WANTED: usize = 3;
@@ -139,6 +139,24 @@ pub fn run(a: &mut Authenticator, user: &str, start: &Start) -> Outcome {
     outcome
 }
 
+/// The set this session adds to: the saved one, or a new one. Tune Gestures
+/// takes no looks, so without a saved face it would save a set no login can
+/// pass.
+fn set_to_add_to(store: &Store, user: &str, uid: u32, step: Step) -> Result<UserTemplates> {
+    // The store's one enrolment opener: a set the TPM could not open in
+    // time stays where it is and the session fails instead (F2).
+    let u = store
+        .open_for_enrolment(user)?
+        .unwrap_or_else(|| UserTemplates::new(user, uid, faceauth_engine::embed::AURAFACE_FILE));
+    if step == Step::Bridge && u.templates.is_empty() {
+        bail!(
+            "no face is enrolled for {}; run `faceauth enroll` first",
+            user
+        );
+    }
+    Ok(u)
+}
+
 /// The session proper. Every precondition is checked before the claim;
 /// once `session` holds the claim, the window is up and every return
 /// goes through `Session::end`, or `run` ends it with the outcome's
@@ -160,11 +178,7 @@ fn run_inner(
             message: "an enrolment session is already running".into(),
         });
     }
-    // The store's one enrolment opener: a set the TPM could not open in
-    // time stays where it is and the session fails instead (F2).
-    let existing = a.store.open_for_enrolment(user)?;
-    let mut u = existing
-        .unwrap_or_else(|| UserTemplates::new(user, uid, faceauth_engine::embed::AURAFACE_FILE));
+    let mut u = set_to_add_to(&a.store, user, uid, step)?;
     if u.model != faceauth_engine::embed::AURAFACE_FILE {
         return Ok(Outcome::Error {
             message: format!(
@@ -811,6 +825,21 @@ mod enrolled_tests {
                 path: String::new(),
             }
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Over a damaged file, enrolling starts fresh and Tune Gestures, which
+    /// takes no looks, does not.
+    #[test]
+    fn tune_gestures_needs_a_saved_face() {
+        let (dir, store) = store("tune");
+        std::fs::write(dir.join("alice.json"), "{").unwrap();
+        let set = |step| set_to_add_to(&store, "alice", 1000, step);
+        assert!(set(Step::Welcome).unwrap().templates.is_empty());
+        let e = set(Step::Bridge).unwrap_err().to_string();
+        assert!(e.starts_with("no face is enrolled for alice"), "{}", e);
+        store.save(&three_looks()).unwrap();
+        assert_eq!(set(Step::Bridge).unwrap().templates.len(), 3);
         let _ = std::fs::remove_dir_all(dir);
     }
 

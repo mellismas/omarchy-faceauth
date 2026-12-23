@@ -591,12 +591,60 @@ mod tests {
         assert!(e.contains("templates for alice are kept"), "{}", e);
         assert!(e.contains(said), "{}", e);
 
-        // The TPM has no part in a damaged plaintext file: that error is told
-        // as it is.
-        std::fs::remove_file(&sealed).unwrap();
-        std::fs::write(store.path_for("alice").unwrap(), "{").unwrap();
-        let e = format!("{:#}", store.open_for_enrolment("alice").unwrap_err());
-        assert!(e.starts_with("parse "), "{}", e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The error for a set in the clear that does not parse says to enrol
+    /// again, so enrolling has to work: it starts from nothing, and the file
+    /// goes only when the new set is saved. A file that could not be read is
+    /// no verdict on what it holds.
+    #[test]
+    fn enrolment_replaces_a_set_in_the_clear_that_does_not_parse() {
+        let dir = temp("openenrol-damaged");
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open_with(&dir, Sealing::Plain("test".into())).unwrap();
+        let plain = store.path_for("alice").unwrap();
+        let mut set = UserTemplates::new("alice", 1000, "glintr100");
+        set.templates.push(tmpl(vec![1.0, 0.0], 1, CAM));
+        // One byte wrong in the model's name: not another model's set.
+        let mut bad_byte = serde_json::to_vec(&set).unwrap();
+        let at = bad_byte.windows(9).position(|w| w == b"glintr100");
+        bad_byte[at.unwrap()] = 0xff;
+        // The same in a field this build ignores.
+        let mut ignored = serde_json::to_vec(&set).unwrap();
+        ignored.splice(1..1, *b"\"old\":\"\xff\",");
+        for damaged in [
+            &b"{"[..],
+            br#"{"version":1,"user":"alice"}"#,
+            &bad_byte,
+            &ignored,
+        ] {
+            std::fs::write(&plain, damaged).unwrap();
+            assert!(store.load("alice").is_err());
+            assert!(store.open_for_enrolment("alice").unwrap().is_none());
+            assert_eq!(std::fs::read(&plain).unwrap(), damaged, "nothing saved yet");
+        }
+        store.save(&set).unwrap();
+        assert!(store.open_for_enrolment("alice").unwrap().is_some());
+
+        // A good set that is not this account's, or not this format, stays.
+        std::fs::copy(&plain, store.path_for("bob").unwrap()).unwrap();
+        assert!(store.open_for_enrolment("bob").is_err(), "alice's set");
+        set.version += 1;
+        std::fs::write(&plain, serde_json::to_vec(&set).unwrap()).unwrap();
+        assert!(store.open_for_enrolment("alice").is_err(), "a later format");
+
+        // The same when the sealed set beside it does not open either.
+        let mut store = Store::open_with_probe(&dir, Sealing::Tpm, || Sealing::Tpm).unwrap();
+        store.creds_bin = fake_creds(&dir, "creds-bad.sh", 1, "Bad message");
+        std::fs::write(&plain, "{").unwrap();
+        std::fs::write(store.sealed_path_for("alice").unwrap(), "damaged").unwrap();
+        assert!(store.open_for_enrolment("alice").unwrap().is_none());
+
+        std::fs::remove_file(&plain).unwrap();
+        std::fs::create_dir(&plain).unwrap();
+        assert!(store.open_for_enrolment("alice").is_err(), "not read");
+        assert!(store.open_for_enrolment("../alice").is_err(), "no name");
         let _ = std::fs::remove_dir_all(dir);
     }
 
