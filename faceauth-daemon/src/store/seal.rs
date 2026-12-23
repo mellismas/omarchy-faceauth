@@ -419,12 +419,19 @@ mod tests {
         assert_eq!(tries().lines().count(), 1, "tried again at once");
         assert!(plain.exists());
 
-        let set = store.load("alice").unwrap().unwrap();
+        let mut set = store.load("alice").unwrap().unwrap();
         assert!(store.save(&set).is_err());
         assert_eq!(tries().lines().count(), 2, "a save always tries");
         store.creds_bin = script(&dir, "creds-echo.sh", "cat");
         store.save(&set).unwrap();
         assert!(store.is_sealed("alice") && !plain.exists());
+
+        // Whatever was wrong with alice's set, bob's does not wait for it.
+        set.user = "bob".into();
+        let bob = store.path_for("bob").unwrap();
+        std::fs::write(&bob, serde_json::to_string(&set).unwrap()).unwrap();
+        assert!(store.load("bob").unwrap().is_some());
+        assert!(store.is_sealed("bob") && !bob.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

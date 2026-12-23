@@ -44,8 +44,7 @@ fn remove_leftover(plain: &Path) {
 /// a set it failed on is tried again at most this often.
 const ASK_GAP: Duration = Duration::from_secs(600);
 
-fn within_gap(last: &Mutex<Option<Instant>>) -> bool {
-    let last = last.lock().map_or(None, |t| *t);
+fn within_gap(last: Option<Instant>) -> bool {
     last.is_some_and(|t| t.elapsed() < ASK_GAP)
 }
 
@@ -61,8 +60,9 @@ pub struct Store {
     sealing: Arc<Mutex<Sealing>>,
     /// When the TPM was last asked.
     asked: Mutex<Option<Instant>>,
-    /// When a load last failed to seal a set it found in the clear.
-    seal_failed: Mutex<Option<Instant>>,
+    /// When a load last failed to seal a user's set it found in the clear. By
+    /// user, because the fault can be in one set.
+    seal_failed: Mutex<HashMap<String, Instant>>,
     /// How to re-probe sealing (tests inject one that stays plain).
     probe: fn() -> Sealing,
     /// The credential tool. Tests point it at /bin/false: an unseal from a
@@ -103,7 +103,7 @@ impl Store {
             dir,
             sealing: Arc::new(Mutex::new(sealing)),
             asked: Mutex::new(None),
-            seal_failed: Mutex::new(None),
+            seal_failed: Mutex::new(HashMap::new()),
             probe,
             creds_bin: PathBuf::from(SYSTEMD_CREDS),
             cache: Mutex::new(HashMap::new()),
@@ -269,7 +269,11 @@ impl Store {
         if self.sealing() != Sealing::Tpm {
             return self.ask_in_background();
         }
-        if within_gap(&self.seal_failed) {
+        let failed = self
+            .seal_failed
+            .lock()
+            .map_or(None, |f| f.get(&t.user).copied());
+        if within_gap(failed) {
             return;
         }
         match self.save(t) {
@@ -281,7 +285,7 @@ impl Store {
             Err(e) => {
                 log::warn!("{}: could not seal: {:#}", plain.display(), e);
                 if let Ok(mut failed) = self.seal_failed.lock() {
-                    *failed = Some(Instant::now());
+                    failed.insert(t.user.clone(), Instant::now());
                 }
             }
         }
@@ -317,7 +321,7 @@ impl Store {
     /// load acts on a yes. Not within `ASK_GAP` of the last question, an
     /// enrolment's included, so a TPM in lockout is left alone.
     fn ask_in_background(&self) {
-        if within_gap(&self.asked) {
+        if within_gap(self.asked.lock().map_or(None, |a| *a)) {
             return;
         }
         if let Err(e) = self.ask() {
