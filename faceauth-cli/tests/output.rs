@@ -4,7 +4,9 @@
 //! the service: no config it writes has the walk-away lock on.
 
 use serde_json::{json, Value};
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -59,7 +61,7 @@ impl Drop for Scratch {
     }
 }
 
-fn faceauth(args: &[&str]) -> Run {
+fn faceauth<A: AsRef<OsStr>>(args: &[A]) -> Run {
     let out = Command::new(env!("CARGO_BIN_EXE_faceauth"))
         .args(args)
         .env_remove("RUST_LOG")
@@ -291,6 +293,131 @@ fn a_lock_time_that_cannot_be_saved_is_an_error_and_changes_nothing() {
         assert!(run.stderr.starts_with(&refused), "{}", run.stderr);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[presence\n");
     }
+}
+
+/// An option typed with nothing after it is refused before the command does
+/// anything, not replaced by its default. Each command here has a scratch
+/// config or socket, so none can reach the live ones.
+#[test]
+fn an_option_without_its_value_is_refused_and_changes_nothing() {
+    let dir = Scratch::new();
+    let path = dir.config(OFF);
+    for (command, ..) in TIMES {
+        for (times, bare) in [
+            (&["--default", "30", "--secure"][..], "--secure"),
+            (&["--default", "--secure", "30"], "--default"),
+        ] {
+            let error = format!("Error: {} needs a value\n", bare);
+            save_times(command, &path, times).is(1, "", &error);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), OFF);
+        }
+    }
+    let socket = dir.0.join("nobody");
+    let socket = socket.to_str().unwrap();
+    for (command, bare) in [
+        (&["enroll", "--look", "--label"][..], "--label"),
+        (&["enroll", "--look", "--seconds"], "--seconds"),
+        (&["enroll", "--look", "--count"], "--count"),
+        (&["enroll", "--start"], "--start"),
+        (&["enroll", "--terminal", "--poses"], "--poses"),
+        (&["consent-answer", "--passwordless"], "--passwordless"),
+    ] {
+        let args = [
+            &command[..1],
+            &["--socket", socket, "--user", "mike"],
+            &command[1..],
+        ];
+        faceauth(&args.concat()).is(1, "", &format!("Error: {} needs a value\n", bare));
+    }
+}
+
+/// A word or a flag a command does not take is refused before the command
+/// does anything, not dropped: `templates delete bob` is not "delete mine".
+/// Each command here has a scratch config or socket, and `on|off` a config
+/// that cannot be read, so that it could not restart the service.
+#[test]
+fn an_argument_a_command_does_not_take_is_refused_and_changes_nothing() {
+    let dir = Scratch::new();
+    let path = dir.config(OFF);
+    let config = path.to_str().unwrap();
+    let models = dir.0.join("models");
+    let manifest = dir.0.join("models.toml");
+    std::fs::write(&manifest, "model = []\n").unwrap();
+    let socket = dir.0.join("nobody");
+    let on_socket = ["--user", "mike", "--socket", socket.to_str().unwrap()];
+    let on_config = ["--config", config];
+    let on_no_config = ["--config", dir.0.to_str().unwrap()];
+    let on_models = [
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--dir",
+        models.to_str().unwrap(),
+    ];
+    for (command, own) in [
+        (&["enroll"][..], &on_socket[..]),
+        (&["templates", "delete"], &on_socket),
+        (&["enrol-control", "redo"], &on_socket),
+        (&["probe"], &on_socket),
+        (&["auth"], &on_socket),
+        (&["calibrate", "--guided"], &on_socket),
+        (&["consent-answer"], &on_socket),
+        (&["presence"], &on_socket),
+        (&["presence", "mode"], &on_socket),
+        (&["presence", "mode", "secure"], &on_socket),
+        (&["presence", "on"], &on_no_config),
+        (&["presence", "off"], &on_no_config),
+        (&["presence", "away-time", "--default", "never"], &on_config),
+        (
+            &["presence", "obscured-lock", "--default", "never"],
+            &on_config,
+        ),
+        (&["doctor"], &[]),
+        (&["models", "fetch"], &on_models),
+    ] {
+        for (extra, error) in [
+            ("bob", "unexpected argument \"bob\""),
+            ("--user=bob", "unknown flag --user=bob"),
+            ("-u", "unknown flag -u"),
+            ("-\x1b[2J", "unknown flag -\\u{1b}[2J"),
+        ] {
+            let args = [command, own, &[extra]].concat();
+            let run = faceauth(&args);
+            assert_eq!(run.stderr, format!("Error: {}\n", error), "{args:?}");
+            assert_eq!((run.code, run.stdout.as_str()), (Some(1), ""), "{args:?}");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), OFF);
+    assert!(!models.exists());
+}
+
+/// The second of two values would be dropped, so it is refused.
+#[test]
+fn an_option_given_twice_is_refused() {
+    let dir = Scratch::new();
+    let socket = dir.0.join("nobody");
+    let own = ["--user", "mike", "--socket", socket.to_str().unwrap()];
+    let args = [&["templates", "delete", "--user", "bob"], &own[..]].concat();
+    faceauth(&args).is(1, "", "Error: --user is given twice\n");
+}
+
+/// Bytes that are no text are a refusal like any other, not a crash.
+#[test]
+fn an_argument_that_is_not_text_is_refused() {
+    faceauth(&["doctor".as_ref(), OsStr::from_bytes(b"\xff")]).is(
+        1,
+        "",
+        "Error: the argument \"\\xFF\" is not text\n",
+    );
+}
+
+/// The approval window shows the command that asked, so `--note` is only
+/// there to be read: the request is the one without it.
+#[test]
+fn a_note_changes_nothing_in_the_request() {
+    let reply = json!({ "result": "no_face", "elapsed_ms": 5 });
+    let (plain, _) = asked(&["auth", "--consent"], reply.clone());
+    let (noted, _) = asked(&["auth", "--consent", "--note", "1/9: nod"], reply);
+    assert_eq!(plain, noted);
 }
 
 /// `presence on|off` restarts the service once it has written the config,
