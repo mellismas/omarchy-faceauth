@@ -587,7 +587,7 @@ mod tests {
         store.creds_bin = script(
             &dir,
             "creds-again.sh",
-            "cd \"${0%/*}\" || exit 1\n[ -e tried ] && exec cat set\n: > tried\necho 'No locks available' >&2\nexit 1",
+            "cat >/dev/null\ncd \"${0%/*}\" || exit 1\n[ -e tried ] && exec cat set\n: > tried\necho 'No locks available' >&2\nexit 1",
         );
         let opened = store.open_for_enrolment("alice").unwrap();
         assert_eq!(opened.expect("the set opens").user, "alice");
