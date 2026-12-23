@@ -53,7 +53,7 @@ pub struct Store {
     /// an enrolment, before it would refuse to write a sealed set, and now
     /// and then while a set lies in the clear (`ask_in_background`).
     sealing: Arc<Mutex<Sealing>>,
-    /// When a load last asked in the background.
+    /// When the TPM was last asked.
     asked: Mutex<Option<Instant>>,
     /// How to re-probe sealing (tests inject one that stays plain).
     probe: fn() -> Sealing,
@@ -274,6 +274,9 @@ impl Store {
     fn ask(&self) -> Result<mpsc::Receiver<Sealing>> {
         let (probe, sealing) = (self.probe, Arc::clone(&self.sealing));
         let (tell, answer) = mpsc::channel();
+        if let Ok(mut a) = self.asked.lock() {
+            *a = Some(Instant::now());
+        }
         std::thread::Builder::new()
             .spawn(move || {
                 let now = probe();
@@ -284,7 +287,7 @@ impl Store {
                             *s = Sealing::Tpm;
                         }
                     }
-                    Sealing::Plain(why) => log::info!("still cannot seal: {}", why),
+                    Sealing::Plain(why) => log::debug!("still cannot seal: {}", why),
                 }
                 let _ = tell.send(now);
             })
@@ -293,12 +296,12 @@ impl Store {
     }
 
     /// Ask without holding up the caller, who may be logging in: the next
-    /// load acts on a yes. At most once per `ASK_GAP`, so a TPM in lockout is
-    /// left alone.
+    /// load acts on a yes. Not within `ASK_GAP` of the last question, an
+    /// enrolment's included, so a TPM in lockout is left alone.
     fn ask_in_background(&self) {
-        match self.asked.lock() {
-            Ok(mut a) if a.is_none_or(|t| t.elapsed() >= ASK_GAP) => *a = Some(Instant::now()),
-            _ => return,
+        let asked = self.asked.lock().map_or(None, |a| *a);
+        if asked.is_some_and(|t| t.elapsed() < ASK_GAP) {
+            return;
         }
         if let Err(e) = self.ask() {
             log::warn!("{:#}", e);
@@ -501,7 +504,7 @@ impl Store {
     /// May a fresh set be written for this user? Not when sealed templates
     /// exist and this store cannot seal: writing plaintext beside them, or
     /// after setting them aside, would be the downgrade sticky sealing
-    /// refuses. Delete the templates first, deliberately (F2).
+    /// refuses. It asks the TPM again before it says so (F2).
     pub fn check_can_replace(&self, user: &str) -> Result<()> {
         if let (Sealing::Plain(why), true) = (self.sealing_now(), self.is_sealed(user)) {
             bail!("templates for {} are sealed and this daemon cannot seal ({}); enrolment refused rather than downgrade them to plaintext. Try again later; delete them only if this machine will never seal again", user, why);

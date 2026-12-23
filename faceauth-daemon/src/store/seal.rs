@@ -531,12 +531,16 @@ mod tests {
     }
 
     /// A TPM that does not answer holds up an enrolment for a few seconds,
-    /// not until the client has given up on it.
+    /// not until the client has given up on it. The load that follows does not
+    /// ask a second time.
     #[test]
     fn enrolment_does_not_wait_for_a_tpm_that_hangs() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         use std::time::{Duration, Instant};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
         let (dir, _, _) = alice_in_the_clear("openenrol-hangs");
         let store = Store::open_with_probe(&dir, Sealing::Plain("hangs".into()), || {
+            ASKED.fetch_add(1, SeqCst);
             std::thread::sleep(Duration::from_secs(20));
             Sealing::Tpm
         })
@@ -544,6 +548,8 @@ mod tests {
         let started = Instant::now();
         assert!(store.open_for_enrolment("alice").unwrap().is_some());
         assert!(started.elapsed() < Duration::from_secs(12), "waited it out");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(ASKED.load(SeqCst), 1, "asked again meanwhile");
         let _ = std::fs::remove_dir_all(dir);
     }
 
