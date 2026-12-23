@@ -145,7 +145,7 @@ impl Store {
     /// A store whose credential tool always fails: for tests that must
     /// never reach the credential service.
     #[cfg(test)]
-    pub(super) fn without_creds(mut self) -> Self {
+    pub(crate) fn without_creds(mut self) -> Self {
         self.creds_bin = PathBuf::from("/bin/false");
         self
     }
@@ -510,30 +510,41 @@ impl Store {
     /// name throughout.
     fn put_in_place(&self, user: &str, new: &Path, target: &Path) -> Result<()> {
         let sealed = self.sealed_path_for(user)?;
-        let unopened = self.starting_over.lock().is_ok_and(|s| s.contains(user));
-        if unopened && sealed.exists() {
-            let aside = self
-                .dir
-                .join(format!("{}.cred.unreadable-{}", user, now_secs()));
+        let unopened = self.is_starting_over(user) && sealed.exists();
+        let aside = self
+            .dir
+            .join(format!("{}.cred.unreadable-{}", user, now_secs()));
+        if unopened {
             std::fs::hard_link(&sealed, &aside)
                 .with_context(|| format!("set aside {}", sealed.display()))?;
+        }
+        std::fs::rename(new, target)?;
+        if unopened {
             log::warn!(
-                "{}: replaced without being opened; kept as {}",
+                "{}: replaced without being opened; the old one is {}",
                 sealed.display(),
                 aside.display()
             );
         }
-        std::fs::rename(new, target)?;
         self.start_over(user, false);
         Ok(())
     }
 
+    fn starting_over(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.starting_over.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Did the last enrolment opened for `user` leave a sealed set that did
+    /// not open?
+    pub fn is_starting_over(&self, user: &str) -> bool {
+        self.starting_over().contains(user)
+    }
+
     fn start_over(&self, user: &str, yes: bool) {
-        let mut s = self.starting_over.lock().unwrap_or_else(|e| e.into_inner());
         if yes {
-            s.insert(user.to_string());
+            self.starting_over().insert(user.to_string());
         } else {
-            s.remove(user);
+            self.starting_over().remove(user);
         }
     }
 
@@ -851,7 +862,7 @@ mod tests {
         }
         let dir = temp("cacheuid");
         let _ = std::fs::remove_dir_all(&dir);
-        let store = Store::open_with(&dir, Sealing::Plain("test".into()))
+        let store = Store::open_with_probe(&dir, Sealing::Tpm, || Sealing::Tpm)
             .unwrap()
             .without_creds()
             .with_uid_resolver(resolver);
@@ -877,6 +888,8 @@ mod tests {
             store.load("alice").unwrap().is_none(),
             "the same name on another uid is not enrolled, cache or no cache"
         );
+        assert!(store.open_for_enrolment("alice").unwrap().is_none());
+        assert!(!store.is_starting_over("alice"), "the set did open");
         let _ = std::fs::remove_dir_all(dir);
     }
 
