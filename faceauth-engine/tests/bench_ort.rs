@@ -58,6 +58,19 @@ fn time(name: &str, n: usize, mut f: impl FnMut()) {
     );
 }
 
+/// A closure that embeds the same synthetic 112x112 crop on a bare
+/// recognition session, once per call.
+fn one_embed(session: &mut ort::session::Session) -> impl FnMut() + '_ {
+    let crop = frame(112, 112);
+    let name = session.inputs().first().unwrap().name().to_string();
+    move || {
+        let input =
+            ort::value::Tensor::from_array(([1usize, 3, 112, 112], crop.to_nchw3(127.5, 127.5)))
+                .unwrap();
+        let _ = session.run(ort::inputs![name.as_str() => input]).unwrap();
+    }
+}
+
 extern "C" {
     fn malloc_trim(pad: usize) -> i32;
 }
@@ -197,14 +210,7 @@ fn bench_ort_recognition_variant() {
     unsafe { malloc_trim(0) };
     let load = t.elapsed().as_secs_f64() * 1e3;
     let r1 = status("VmRSS:");
-    let crop = frame(112, 112);
-    let name = s.inputs().first().unwrap().name().to_string();
-    let mut run = || {
-        let input =
-            ort::value::Tensor::from_array(([1usize, 3, 112, 112], crop.to_nchw3(127.5, 127.5)))
-                .unwrap();
-        let _ = s.run(ort::inputs![name.as_str() => input]).unwrap();
-    };
+    let mut run = one_embed(&mut s);
     run();
     run();
     let n = 20;
@@ -253,14 +259,7 @@ fn bench_ort_session_threads() {
         unsafe { malloc_trim(0) };
         println!("after malloc_trim: +{} MB", (status("VmRSS:") - r0) / 1024);
     }
-    let crop = frame(112, 112);
-    let name = e.inputs().first().unwrap().name().to_string();
-    let mut run = || {
-        let input =
-            ort::value::Tensor::from_array(([1usize, 3, 112, 112], crop.to_nchw3(127.5, 127.5)))
-                .unwrap();
-        let _ = e.run(ort::inputs![name.as_str() => input]).unwrap();
-    };
+    let mut run = one_embed(&mut e);
     run();
     run();
     let (c0, t0) = (cpu_ticks(), Instant::now());

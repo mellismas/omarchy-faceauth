@@ -212,9 +212,19 @@ mod tests {
         );
     }
 
-    fn mesh_with(points: &[(usize, [f32; 3])]) -> Mesh {
+    /// The landmarks `head_pose` reads, on a level frontal face, with
+    /// `moved` put elsewhere; every other point is zero.
+    fn level_face_with(moved: &[(usize, [f32; 3])]) -> Mesh {
+        let level = [
+            (RIGHT_CHEEK, [0.0, 50.0, 0.0]),
+            (LEFT_CHEEK, [100.0, 50.0, 0.0]),
+            (FOREHEAD, [50.0, 0.0, 0.0]),
+            (CHIN, [50.0, 120.0, 0.0]),
+            (RIGHT_EYE_OUTER, [20.0, 40.0, 0.0]),
+            (LEFT_EYE_OUTER, [80.0, 40.0, 0.0]),
+        ];
         let mut p = vec![[0.0f32; 3]; 468];
-        for &(i, v) in points {
+        for &(i, v) in level.iter().chain(moved) {
             p[i] = v;
         }
         Mesh {
@@ -225,15 +235,7 @@ mod tests {
 
     #[test]
     fn a_level_frontal_face_reads_zero() {
-        let m = mesh_with(&[
-            (RIGHT_CHEEK, [0.0, 50.0, 0.0]),
-            (LEFT_CHEEK, [100.0, 50.0, 0.0]),
-            (FOREHEAD, [50.0, 0.0, 0.0]),
-            (CHIN, [50.0, 120.0, 0.0]),
-            (RIGHT_EYE_OUTER, [20.0, 40.0, 0.0]),
-            (LEFT_EYE_OUTER, [80.0, 40.0, 0.0]),
-        ]);
-        let hp = head_pose(&m);
+        let hp = head_pose(&level_face_with(&[]));
         assert!(
             hp.yaw.abs() < 0.01 && hp.pitch.abs() < 0.01 && hp.roll.abs() < 0.01,
             "{:?}",
@@ -244,35 +246,17 @@ mod tests {
     #[test]
     fn the_signs_follow_the_geometry() {
         // Chin nearer the camera than the forehead: chin up, pitch negative.
-        let up = mesh_with(&[
-            (RIGHT_CHEEK, [0.0, 50.0, 0.0]),
-            (LEFT_CHEEK, [100.0, 50.0, 0.0]),
-            (FOREHEAD, [50.0, 0.0, 10.0]),
-            (CHIN, [50.0, 100.0, -30.0]),
-            (RIGHT_EYE_OUTER, [20.0, 40.0, 0.0]),
-            (LEFT_EYE_OUTER, [80.0, 40.0, 0.0]),
-        ]);
+        let up = level_face_with(&[(FOREHEAD, [50.0, 0.0, 10.0]), (CHIN, [50.0, 100.0, -30.0])]);
         let hp = head_pose(&up);
         assert!(hp.pitch < -15.0, "{:?}", hp);
         // Left cheek receding: turned toward the subject's left, yaw positive.
-        let left = mesh_with(&[
+        let left = level_face_with(&[
             (RIGHT_CHEEK, [0.0, 50.0, -20.0]),
             (LEFT_CHEEK, [80.0, 50.0, 20.0]),
-            (FOREHEAD, [50.0, 0.0, 0.0]),
-            (CHIN, [50.0, 120.0, 0.0]),
-            (RIGHT_EYE_OUTER, [20.0, 40.0, 0.0]),
-            (LEFT_EYE_OUTER, [80.0, 40.0, 0.0]),
         ]);
         assert!(head_pose(&left).yaw > 15.0);
         // Left eye lower: roll positive.
-        let tilt = mesh_with(&[
-            (RIGHT_CHEEK, [0.0, 50.0, 0.0]),
-            (LEFT_CHEEK, [100.0, 50.0, 0.0]),
-            (FOREHEAD, [50.0, 0.0, 0.0]),
-            (CHIN, [50.0, 120.0, 0.0]),
-            (RIGHT_EYE_OUTER, [20.0, 40.0, 0.0]),
-            (LEFT_EYE_OUTER, [80.0, 60.0, 0.0]),
-        ]);
+        let tilt = level_face_with(&[(LEFT_EYE_OUTER, [80.0, 60.0, 0.0])]);
         assert!(head_pose(&tilt).roll > 15.0);
     }
 }

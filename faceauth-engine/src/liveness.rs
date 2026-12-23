@@ -416,6 +416,44 @@ mod phase_tests {
         }
     }
 
+    /// Which pairs the daemon's strobe gate offers, on a synthetic lit/unlit
+    /// sequence: only the ones that follow the mask, and none across a
+    /// dropped frame (H7, J8). The gate drives this tracker and resets it
+    /// at a gap; the camera itself is not covered here.
+    #[test]
+    fn pairs_only_follow_the_mask_and_a_gap_starts_the_lock_over() {
+        let mask = 0b1011_0010u8;
+        let mut phase = StrobePhase::with_pattern(mask);
+        let offered = run(mask, &mut phase, 0, 24);
+        assert!(
+            !offered[..8].iter().any(|p| *p),
+            "nothing before eight frames have followed the mask"
+        );
+        let rising: Vec<usize> = (8..24)
+            .filter(|&i| {
+                let prev = (mask >> (7 - ((i - 1) % 8))) & 1;
+                let now = (mask >> (7 - (i % 8))) & 1;
+                prev == 0 && now == 1
+            })
+            .collect();
+        for (i, offered) in offered.iter().enumerate().skip(8) {
+            assert_eq!(*offered, rising.contains(&i), "frame {}", i);
+        }
+        // A dropped frame: the gate resets the phase, and the next pair
+        // comes only after eight more frames on the mask.
+        phase.reset();
+        let again = run(mask, &mut phase, 3, 20);
+        assert!(
+            !again[..8].iter().any(|p| *p),
+            "no pair inside the new lock"
+        );
+        assert!(again[8..].iter().any(|p| *p), "and pairs again once locked");
+        // A stream that brightens on its own schedule is never a pair.
+        let mut phase = StrobePhase::with_pattern(mask);
+        let stray = run(0b1010_1010, &mut phase, 0, 32);
+        assert!(!stray.iter().any(|p| *p));
+    }
+
     #[test]
     fn a_stream_that_alternates_on_its_own_is_never_in_phase() {
         let mask = 0b1011_0100u8;

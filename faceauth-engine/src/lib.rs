@@ -14,6 +14,9 @@ pub mod image;
 pub mod liveness;
 pub mod mesh;
 pub mod motion;
+#[cfg(test)]
+#[path = "../tests/common/noise.rs"]
+mod noise;
 pub mod pose;
 pub mod runtime;
 
