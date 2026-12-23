@@ -206,21 +206,29 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// A store that cannot seal must not turn a sealed file into plaintext.
-    #[test]
-    fn a_plain_store_never_downgrades_a_sealed_file() {
-        let dir = temp("sticky");
+    /// A store that cannot seal, now or on a second probe, over a sealed
+    /// file for alice: its directory, the store and the file.
+    fn plain_store_with_a_sealed_set(name: &str) -> (PathBuf, Store, PathBuf) {
+        let dir = temp(name);
+        let _ = std::fs::remove_dir_all(&dir);
         // The re-probe must stay plain here: on a machine where PID 1 unseals
         // for any user, Sealing::detect() succeeds even in a user's test run.
         let store = Store::open_with_probe(
             &dir,
-            Sealing::Plain("probe failed in this test".into()),
+            Sealing::Plain("TPM probe failed: timeout".into()),
             || Sealing::Plain("still failing".into()),
         )
         .unwrap()
         .without_creds();
         let sealed = store.sealed_path_for("alice").unwrap();
-        std::fs::write(&sealed, b"not a real blob").unwrap();
+        std::fs::write(&sealed, b"blob").unwrap();
+        (dir, store, sealed)
+    }
+
+    /// A store that cannot seal must not turn a sealed file into plaintext.
+    #[test]
+    fn a_plain_store_never_downgrades_a_sealed_file() {
+        let (dir, store, sealed) = plain_store_with_a_sealed_set("sticky");
         let mut u = UserTemplates::new("alice", 1000, "glintr100");
         u.templates.push(tmpl(vec![1.0, 0.0], 1, CAM));
         let e = store.save(&u).unwrap_err().to_string();
@@ -310,17 +318,7 @@ mod tests {
 
         // A store that cannot seal refuses to replace a sealed set, so the
         // recovery cannot downgrade it (the round-3 PoC, inverted).
-        let dir2 = temp("noaside");
-        let _ = std::fs::remove_dir_all(&dir2);
-        let plain = Store::open_with_probe(
-            &dir2,
-            Sealing::Plain("TPM probe failed: timeout".into()),
-            || Sealing::Plain("still failing".into()),
-        )
-        .unwrap()
-        .without_creds();
-        let sealed2 = plain.sealed_path_for("alice").unwrap();
-        std::fs::write(&sealed2, b"blob").unwrap();
+        let (dir2, plain, sealed2) = plain_store_with_a_sealed_set("noaside");
         let e = plain.check_can_replace("alice").unwrap_err().to_string();
         assert!(e.contains("enrolment refused"), "{}", e);
         assert!(
@@ -393,17 +391,7 @@ mod tests {
             .starts_with("alice.cred.unreadable-")));
 
         // A store that cannot seal refuses before it touches the blob.
-        let dir2 = temp("openenrol-plain");
-        let _ = std::fs::remove_dir_all(&dir2);
-        let plain = Store::open_with_probe(
-            &dir2,
-            Sealing::Plain("TPM probe failed: timeout".into()),
-            || Sealing::Plain("still failing".into()),
-        )
-        .unwrap()
-        .without_creds();
-        let sealed2 = plain.sealed_path_for("alice").unwrap();
-        std::fs::write(&sealed2, b"blob").unwrap();
+        let (dir2, plain, sealed2) = plain_store_with_a_sealed_set("openenrol-plain");
         let e = plain.open_for_enrolment("alice").unwrap_err().to_string();
         assert!(e.contains("enrolment refused"), "{}", e);
         assert!(sealed2.exists());
