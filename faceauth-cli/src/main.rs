@@ -77,6 +77,7 @@ fn main() -> Result<()> {
                 // it, and the outcome comes back here. `--guided` still
                 // names it for scripts written when it was not the default.
                 let start_at = opt(rest, "--start");
+                faceauth_daemon::enrol::Step::from_start(start_at).map_err(|e| anyhow!(e))?;
                 println!(
                     "Enrolling {}: follow the window on your screen. This terminal waits for it.",
                     user
@@ -106,12 +107,13 @@ fn main() -> Result<()> {
             only_args(rest, &["--manifest", "--dir"], &[]).and_then(|()| models_fetch(rest))
         }
         ["doctor", rest @ ..] => doctor(rest),
-        ["enrol-control", word, rest @ ..] => {
-            // From the enrolment window: continue, redo or cancel.
+        ["enrol-control", word @ ("continue" | "redo" | "cancel"), rest @ ..] => {
+            // From the enrolment window.
             let (socket, user) = socket_and_user(rest, &[], &[])?;
             let o = faceauth_daemon::server::enrol_control(&socket, &user, word)?;
             finish(&o)
         }
+        ["enrol-control", ..] => bail!("enrol-control takes continue, redo or cancel first"),
         ["probe", rest @ ..] => {
             let (socket, user) = socket_and_user(rest, &[], &[])?;
             let o = faceauth_daemon::server::probe(&socket, &user, Duration::from_secs(5))?;

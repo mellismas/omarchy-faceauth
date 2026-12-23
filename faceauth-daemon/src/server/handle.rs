@@ -116,7 +116,8 @@ struct Request {
     presence_mode: Option<String>,
 }
 
-/// How long a look for `enroll --look` may take, whatever was asked for.
+/// How long one look of `enroll --look` or `enroll --terminal` may take,
+/// whatever was asked for.
 pub fn look_seconds(asked: f32) -> f32 {
     asked.clamp(4.0, 20.0)
 }

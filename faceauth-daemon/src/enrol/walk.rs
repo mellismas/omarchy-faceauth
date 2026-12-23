@@ -8,8 +8,8 @@ use super::dot::{
 };
 use super::session::{broadcast, is_active, take_control, Session};
 use super::steps::{
-    begin_kind, last_step, message_for, round_at, round_count, swing, unknown_start, Step,
-    READ_SLOTS, READ_SLOT_SECONDS, ROUND_COUNTDOWN,
+    begin_kind, last_step, message_for, round_at, round_count, swing, Step, READ_SLOTS,
+    READ_SLOT_SECONDS, ROUND_COUNTDOWN,
 };
 #[cfg(feature = "dev-tools")]
 use super::stream::TickRecord;
@@ -111,10 +111,9 @@ fn enrolled(store: &Store, user: &str, u: &UserTemplates, added: usize) -> Outco
 /// enrolment outcome; the window is summoned at the start and hidden at
 /// the end, whichever way the session ends.
 pub fn run(a: &mut Authenticator, user: &str, start: &Start) -> Outcome {
-    let Some(step) = Step::from_start(start.start_at.as_deref()) else {
-        return Outcome::Error {
-            message: unknown_start(start.start_at.as_deref().unwrap_or_default()),
-        };
+    let step = match Step::from_start(start.start_at.as_deref()) {
+        Ok(step) => step,
+        Err(message) => return Outcome::Error { message },
     };
     let mut session = None;
     let outcome = match run_inner(a, user, start, step, &mut session) {
