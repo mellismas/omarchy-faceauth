@@ -4,16 +4,10 @@ Run from the repository root with a Python that has PyYAML:
     python3 -m unittest discover -s .github/claude-review-check -v
 CLAUDE_REVIEW_WORKFLOW names another copy of the workflow to test instead (a red run against an older one).
 The step tests run the workflow's own `run:` scripts under bash with a stand-in gh that contacts nothing;
-they need a POSIX system with bash and jq, as on the workflow's ubuntu-latest runner, and skip elsewhere.
-The steps use bash 4 or later (${x,,} and mapfile), GNU stat (stat -c %s), and a case-sensitive filesystem, as on
-that runner. Where those aren't the defaults, as on stock macOS (bash 3.2, BSD stat, a case-insensitive temp volume),
-set CLAUDE_REVIEW_BASH and CLAUDE_REVIEW_STAT to absolute paths of an executable bash 4 or later and GNU stat, and
-point TMPDIR at a case-sensitive volume. The bash replaces the one on PATH; the stat goes ahead of /usr/bin on the
-steps' PATH. A bad value fails the step tests with fixed text, and a bash or stat lacking what the steps use fails
-them with a message naming the variable to set; neither skips them. On stock macOS that turns 9 cryptic failures
-into 73 clear ones (72 name what to set; the jq-outside-PATH test fails because its child run hits the same check):
-the other 64 step tests had passed only by running under bash 3.2, which isn't the interpreter the workflow's steps
-run under. Unset, the steps run under the bash on PATH and the system stat, as before.
+they need Linux with bash and jq, as on the workflow's ubuntu-latest runner, and skip elsewhere.
+The steps use bash 4 or later (${x,,} and mapfile), GNU stat (stat -c %s), and a case-sensitive filesystem.
+On Linux, set CLAUDE_REVIEW_BASH and CLAUDE_REVIEW_STAT to absolute executable paths to override the bash
+on PATH and the system stat. Invalid overrides fail the step tests. Use a case-sensitive volume for TMPDIR.
 """
 
 from __future__ import annotations
@@ -26,6 +20,7 @@ import os
 import re
 import shutil
 import signal
+import site
 import socket
 import contextlib
 import io
@@ -50,12 +45,12 @@ HEAD = "1" * 40
 BASE = "2" * 40
 SHA = "bbf0250c9672175517039bce8e01e0ec1dfc7b23"
 CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
-# The workflow's steps run on ubuntu-latest, so the tests that run them need a POSIX system as well as bash and jq.
-# Git Bash and a WinGet jq pass a bash-and-jq check on Windows, but the steps' environment and paths are POSIX, so
-# there every step test failed; off POSIX the three step classes are skipped, with this reason, rather than run. Tests
+# The workflow's steps run on ubuntu-latest, so the tests that run them need Linux as well as bash and jq.
+# Git Bash and a WinGet jq on Windows, and BSD userland and Bash 3.2 on macOS, do not match ubuntu-latest's
+# GNU/Linux environment; off Linux the four step classes are skipped, with this reason, rather than run. Tests
 # that only read the workflow file live in BoundaryTest, which runs everywhere.
 def _resolve_tool(name: str) -> str | None:
-    if os.name != "posix":
+    if not sys.platform.startswith("linux"):
         return None
     found = shutil.which(name)
     if not found:
@@ -69,7 +64,7 @@ def _env_tool(var: str) -> tuple[str | None, str | None]:
     """A tool named by an absolute path in var, or (None, None) when var is unset. Nothing is looked up by name; a
     value that isn't an absolute path to an executable regular file gives an error, with fixed text, instead."""
     raw = os.environ.get(var)
-    if raw is None or os.name != "posix":
+    if raw is None or not sys.platform.startswith("linux"):
         return None, None
     if os.path.isabs(raw) and os.path.isfile(raw) and os.access(raw, os.X_OK):
         return raw, None
@@ -81,9 +76,9 @@ STAT, STAT_ENV_ERROR = _env_tool("CLAUDE_REVIEW_STAT")
 TOOL_ENV_ERROR = "; ".join(e for e in (BASH_ENV_ERROR, STAT_ENV_ERROR) if e)
 BASH = BASH_ENV if "CLAUDE_REVIEW_BASH" in os.environ else _resolve_tool("bash")
 JQ = _resolve_tool("jq")
-# A bad CLAUDE_REVIEW_BASH or CLAUDE_REVIEW_STAT fails the step tests rather than skipping them.
+# On Linux a bad CLAUDE_REVIEW_BASH or CLAUDE_REVIEW_STAT fails the step tests rather than skipping them.
 STEPS_RUN = bool(BASH and JQ) or bool(TOOL_ENV_ERROR)
-STEPS_SKIP = "the workflow's steps run on ubuntu-latest: needs a POSIX system with bash and jq"
+STEPS_SKIP = "the workflow's steps run on ubuntu-latest: needs Linux with bash and jq"
 _STEP_TOOLS_PROBLEM: list[str] = []
 
 
@@ -127,7 +122,7 @@ def _write_exec_launcher(dest: Path, target: str) -> None:
 
 
 def _errors_stay_inside(helper: Callable[..., Any]) -> Callable[..., Any]:
-    # The #77 helpers hold caller paths, child output, and the environment. An error escaping one of them, from any
+    # These helpers hold caller paths, workflow data, child output, and the environment. An error escaping one of them, from any
     # line, would carry those frames into the failing test's report for unittest --locals to print, so the helper
     # returns None instead.
     @functools.wraps(helper)
@@ -514,6 +509,25 @@ def _workflow_text() -> str:
         raise AssertionError("the workflow file could not be read as UTF-8 text") from None
 
 
+def _workflow_bytes() -> bytes:
+    # Pass the bytes straight to the fixture writer. A later assertion can dump all the test's locals.
+    return _workflow_text().encode("utf-8")
+
+
+# A repo fixture can request a workflow copy without holding its contents in the caller's locals.
+_WORKFLOW_FIXTURE = object()
+
+
+@_errors_stay_inside
+def _write_workflow_copy(dest: Path) -> str:
+    try:
+        data = _workflow_bytes()
+    except AssertionError as exc:
+        return str(exc)
+    dest.write_bytes(data)
+    return ""
+
+
 def _workflow() -> dict[str, Any]:
     # Never keep the raw text or a non-mapping value in a failing frame: unittest --locals dumps frame locals.
     try:
@@ -623,6 +637,26 @@ def _find_checkout_in_steps(steps: list[dict[str, Any]]) -> dict[str, Any] | Non
     return None
 
 
+def _mutation_steps(wf: dict[str, Any], job: str) -> list[dict[str, Any]]:
+    steps = _extract_job_steps(wf, job)
+    if steps is None:
+        del wf
+        raise AssertionError(f"the {job} job has no list of steps")
+    return steps
+
+
+def _resolve_pr_step(wf: dict[str, Any]) -> dict[str, Any]:
+    try:
+        steps = _mutation_steps(wf, "resolve")
+    finally:
+        del wf
+    step = next((item for item in steps if item.get("id") == "pr"), None)
+    if step is not None:
+        return step
+    del steps, step
+    raise AssertionError("the resolve job has no pr step")
+
+
 def _run_exclusion_order_checks(
     check_wf: Callable[[dict[str, Any]], tuple[int, list[str]]],
 ) -> tuple[list[tuple[str, str | None]], str | None]:
@@ -648,34 +682,37 @@ def _run_exclusion_order_checks(
         return [], "the review job has no checkout step"
 
     def index(w: dict[str, Any], key: str) -> int:
-        return next(i for i, s in enumerate(w["jobs"]["review"]["steps"]) if key in (s.get("id"), s.get("name")))
+        for i, step in enumerate(_mutation_steps(w, "review")):
+            if key in (step.get("id"), step.get("name")):
+                return i
+        raise AssertionError("the review job lacks a required exclusion step")
 
     def move(w: dict[str, Any], key: str, before: str) -> None:
-        st = w["jobs"]["review"]["steps"]
+        st = _mutation_steps(w, "review")
         step = st.pop(index(w, key))
         st.insert(index(w, before), step)
 
     cases: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
-        "no exclude step": (lambda w: w["jobs"]["review"]["steps"].pop(index(w, "exclude")), "no single run step with id exclude"),
-        "no gate step": (lambda w: w["jobs"]["review"]["steps"].pop(index(w, "gate")), "no single run step with id gate"),
-        "two gate steps": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), copy.deepcopy(w["jobs"]["review"]["steps"][index(w, "gate")])), "no single run step with id gate"),
-        "two gate steps, other case": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), {"id": "GATE", "run": "true"}), "no single run step with id gate"),
+        "no exclude step": (lambda w: _mutation_steps(w, "review").pop(index(w, "exclude")), "no single run step with id exclude"),
+        "no gate step": (lambda w: _mutation_steps(w, "review").pop(index(w, "gate")), "no single run step with id gate"),
+        "two gate steps": (lambda w: _mutation_steps(w, "review").insert(index(w, "gate"), copy.deepcopy(_mutation_steps(w, "review")[index(w, "gate")])), "no single run step with id gate"),
+        "two gate steps, other case": (lambda w: _mutation_steps(w, "review").insert(index(w, "gate"), {"id": "GATE", "run": "true"}), "no single run step with id gate"),
         "the exclude step before the checkout": (lambda w: move(w, "exclude", "Refuse debug logging"), "a checkout comes after the exclude step"),
-        "a second checkout after the exclude step": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), copy.deepcopy(_checkout(w))), "a checkout comes after the exclude step"),
+        "a second checkout after the exclude step": (lambda w: _mutation_steps(w, "review").insert(index(w, "gate"), copy.deepcopy(_checkout(w))), "a checkout comes after the exclude step"),
         "the gate before the exclude step": (lambda w: move(w, "gate", "exclude"), "the gate step comes before the exclude step"),
         "the fetch before the gate": (lambda w: move(w, "Fetch the change", "gate"), "before the gate step"),
         "the Claude step before the gate": (lambda w: move(w, "claude", "gate"), "before the gate step"),
         "the fetch after the Claude step": (lambda w: move(w, "claude", "Fetch the change"), "fetched after the Claude step"),
-        "the gate may fail and go on": (lambda w: w["jobs"]["review"]["steps"][index(w, "gate")].__setitem__("continue-on-error", True), "sets if or continue-on-error"),
-        "the exclude step may fail and go on": (lambda w: w["jobs"]["review"]["steps"][index(w, "exclude")].__setitem__("continue-on-error", True), "sets if or continue-on-error"),
-        "a step between exclude and gate sets continue-on-error": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), {"run": "true", "continue-on-error": True}), "sets if or continue-on-error"),
-        "a step between exclude and gate sets if": (lambda w: w["jobs"]["review"]["steps"].insert(index(w, "gate"), {"run": "true", "if": "${{ always() }}"}), "sets if or continue-on-error"),
-        "the fetch runs after a stop": (lambda w: w["jobs"]["review"]["steps"][index(w, "Fetch the change")].__setitem__("if", "${{ always() }}"), "does not guard against steps.gate.outputs.excluded"),
-        "the prompt runs after a stop": (lambda w: w["jobs"]["review"]["steps"][index(w, "prompt")].__setitem__("if", "${{ !cancelled() }}"), "does not guard against steps.gate.outputs.excluded"),
-        "the fetch drops its gate guard": (lambda w: w["jobs"]["review"]["steps"][index(w, "Fetch the change")].pop("if", None), "does not guard against steps.gate.outputs.excluded"),
-        "the Claude step drops its gate guard": (lambda w: w["jobs"]["review"]["steps"][index(w, "claude")].pop("if", None), "does not guard against steps.gate.outputs.excluded"),
-        "the check step drops its gate guard": (lambda w: w["jobs"]["review"]["steps"][index(w, "check")].pop("if", None), "does not guard against steps.gate.outputs.excluded"),
-        "the check step may fail and go on": (lambda w: w["jobs"]["review"]["steps"][index(w, "check")].__setitem__("continue-on-error", True), "sets continue-on-error after the gate step"),
+        "the gate may fail and go on": (lambda w: _mutation_steps(w, "review")[index(w, "gate")].__setitem__("continue-on-error", True), "sets if or continue-on-error"),
+        "the exclude step may fail and go on": (lambda w: _mutation_steps(w, "review")[index(w, "exclude")].__setitem__("continue-on-error", True), "sets if or continue-on-error"),
+        "a step between exclude and gate sets continue-on-error": (lambda w: _mutation_steps(w, "review").insert(index(w, "gate"), {"run": "true", "continue-on-error": True}), "sets if or continue-on-error"),
+        "a step between exclude and gate sets if": (lambda w: _mutation_steps(w, "review").insert(index(w, "gate"), {"run": "true", "if": "${{ always() }}"}), "sets if or continue-on-error"),
+        "the fetch runs after a stop": (lambda w: _mutation_steps(w, "review")[index(w, "Fetch the change")].__setitem__("if", "${{ always() }}"), "does not guard against steps.gate.outputs.excluded"),
+        "the prompt runs after a stop": (lambda w: _mutation_steps(w, "review")[index(w, "prompt")].__setitem__("if", "${{ !cancelled() }}"), "does not guard against steps.gate.outputs.excluded"),
+        "the fetch drops its gate guard": (lambda w: _mutation_steps(w, "review")[index(w, "Fetch the change")].pop("if", None), "does not guard against steps.gate.outputs.excluded"),
+        "the Claude step drops its gate guard": (lambda w: _mutation_steps(w, "review")[index(w, "claude")].pop("if", None), "does not guard against steps.gate.outputs.excluded"),
+        "the check step drops its gate guard": (lambda w: _mutation_steps(w, "review")[index(w, "check")].pop("if", None), "does not guard against steps.gate.outputs.excluded"),
+        "the check step may fail and go on": (lambda w: _mutation_steps(w, "review")[index(w, "check")].__setitem__("continue-on-error", True), "sets continue-on-error after the gate step"),
     }
     results: list[tuple[str, str | None]] = []
     for label, (mutate, phrase) in cases.items():
@@ -821,10 +858,198 @@ def _checkout(wf: dict[str, Any]) -> dict[str, Any]:
     raise AssertionError(err)
 
 
+def _claude_args_text(wf: dict[str, Any]) -> tuple[str | None, str | None]:
+    step, err = _find_claude(wf)
+    if err is not None or step is None:
+        return None, err or "the review job has no Claude step"
+    inputs = step.get("with")
+    raw = inputs.get("claude_args") if isinstance(inputs, dict) else None
+    if not isinstance(raw, str):
+        return None, "the Claude step has no string claude_args"
+    return raw, None
+
+
+def _edit_claude_args(wf: dict[str, Any], old: str, new: str) -> str | None:
+    step, err = _find_claude(wf)
+    if err is not None or step is None:
+        return err or "the review job has no Claude step"
+    inputs = step.get("with")
+    raw = inputs.get("claude_args") if isinstance(inputs, dict) else None
+    if not isinstance(raw, str):
+        return "the Claude step has no string claude_args"
+    if old not in raw:
+        return f"the Claude step's claude_args does not contain {old!r}"
+    inputs["claude_args"] = raw.replace(old, new)
+    return None
+
+
 def _args(wf: dict[str, Any], old: str, new: str) -> None:
-    c = _claude(wf)["with"]
-    assert old in c["claude_args"], old
-    c["claude_args"] = c["claude_args"].replace(old, new)
+    err = _edit_claude_args(wf, old, new)
+    if err is not None:
+        del wf
+        raise AssertionError(err) from None
+
+
+def _claude_args_contains(rule: str) -> tuple[bool, str | None]:
+    try:
+        wf = _workflow()
+    except AssertionError as exc:
+        msg = exc.args[0] if exc.args and isinstance(exc.args[0], str) else "failed to load the workflow"
+        return False, msg
+    raw, err = _claude_args_text(wf)
+    if err is not None or raw is None:
+        return False, err or "the Claude step has no string claude_args"
+    return rule in raw, None
+
+
+def _run_mutation_check(
+    check_wf: Callable[[dict[str, Any]], tuple[int, list[str]]],
+    mutate: Callable[[dict[str, Any]], Any],
+    verify: Callable[[int, list[str]], str | None],
+) -> str | None:
+    try:
+        wf = _workflow()
+    except AssertionError as exc:
+        return exc.args[0] if exc.args and isinstance(exc.args[0], str) else "failed to load the workflow"
+    try:
+        mutate(wf)
+    except AssertionError as exc:
+        return exc.args[0] if exc.args and isinstance(exc.args[0], str) else "workflow mutation failed"
+    except Exception:
+        return "the workflow lacks the expected structure for this mutation"
+    try:
+        code, messages = check_wf(wf)
+    except Exception:
+        return "the workflow could not be checked cleanly"
+    try:
+        return verify(code, messages)
+    except Exception:
+        return "the workflow checker returned unusable diagnostics"
+
+
+def _absolutize_path_list(value: str) -> str:
+    if not value:
+        return value
+    cwd = os.getcwd()
+    parts: list[str] = []
+    for entry in value.split(os.pathsep):
+        if not entry:
+            parts.append("" if os.name == "nt" else cwd)
+        elif os.name == "nt":
+            if len(entry) >= 2 and entry[0] == entry[-1] == '"':
+                inner = entry[1:-1]
+                parts.append(f'"{os.path.abspath(inner)}"' if inner else entry)
+            else:
+                parts.append(os.path.abspath(entry))
+        else:
+            # Preserve symlink/.. spelling on POSIX, matching _resolve_tool: os.path.abspath collapses it lexically.
+            parts.append(entry if os.path.isabs(entry) else os.path.join(cwd, entry))
+    return os.pathsep.join(parts)
+
+
+def _run_boundary_python(args: list[str], workflow: Path | None = None, *,
+                         limit: Callable[[], None] | None = None, timeout: int = 60,
+                         extra_env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    # The child needs platform and tool paths, but no service credentials or parent Python flags. Its user
+    # site-packages, where `pip install --user` puts PyYAML, comes from HOME, or APPDATA on Windows, or
+    # PYTHONUSERBASE when set; all three only locate that folder.
+    names = ("PATH", "SystemRoot", "WINDIR", "HOME", "USERPROFILE", "APPDATA", "PYTHONUSERBASE", "TMP", "TEMP", "TMPDIR")
+    env = {name: os.environ[name] for name in names if name in os.environ}
+    if "PATH" in env:
+        env["PATH"] = _absolutize_path_list(env["PATH"])
+    env.update(PYTHON_COLORS="0", PYTHONIOENCODING="utf-8")
+    if extra_env:
+        env.update(extra_env)
+    if workflow is not None:
+        env["CLAUDE_REVIEW_WORKFLOW"] = str(workflow)
+    return subprocess.run([sys.executable, "-B", *args], cwd=HERE, env=env,  # nosec B603 - fixed argv
+                          preexec_fn=limit, capture_output=True, text=True, encoding="utf-8", timeout=timeout, check=False)
+
+
+def _non_linux_gate_error() -> str | None:
+    # Patch the platform before importing the module so class decorators also see Darwin.
+    script = (
+        "import os, shutil, sys, unittest\n"
+        "sys.platform = 'darwin'\n"
+        "shutil.which = lambda name: f'/usr/bin/{name}'\n"
+        "if 'overrides' in sys.argv:\n"
+        "    os.environ.update(CLAUDE_REVIEW_BASH='bad-bash', CLAUDE_REVIEW_STAT='bad-stat')\n"
+        f"import {Path(__file__).stem} as m\n"
+        "if m.BASH is not None or m.JQ is not None or m.TOOL_ENV_ERROR or m.STEPS_RUN is not False:\n"
+        "    sys.exit(10)\n"
+        "for cls in (m.CoverageTest, m.RenderedScreenTest, m.ResolveTest, m.ExclusionTest):\n"
+        "    suite = unittest.defaultTestLoader.loadTestsFromTestCase(cls)\n"
+        "    count = suite.countTestCases()\n"
+        "    result = unittest.TestResult()\n"
+        "    suite.run(result)\n"
+        "    if not count or not result.wasSuccessful() or result.testsRun != count or len(result.skipped) != count:\n"
+        "        sys.exit(11)\n"
+        "    if any(reason != m.STEPS_SKIP for _test, reason in result.skipped):\n"
+        "        sys.exit(12)\n"
+    )
+    try:
+        for args in (["-c", script], ["-O", "-c", script, "overrides"]):
+            result = _run_boundary_python(args)
+            if result.returncode:
+                break
+    except subprocess.TimeoutExpired:
+        return "the non-Linux gating check did not finish within 60 seconds"
+    except Exception:
+        return "the non-Linux gating check could not run cleanly"
+    return {
+        0: None,
+        # 10 and up, so an import error or uncaught exception (exit 1) can't pass for a gating result.
+        10: "Linux step tools or tests were enabled on Darwin",
+        11: "the Darwin subprocess did not skip all four workflow step suites",
+        12: "the Darwin subprocess reported an unexpected skip reason",
+    }.get(result.returncode, "the non-Linux gating check could not run cleanly")
+
+
+def _user_site_error() -> str | None:
+    # Like the other child checks, every failure ends as fixed text, so the child's environment never reaches a
+    # unittest failure frame.
+    try:
+        run = _run_boundary_python(["-c", "import site; print(site.getusersitepackages())"])
+        if run.returncode != 0 or run.stdout.strip() != site.getusersitepackages():
+            return "the boundary child looks for user site-packages somewhere other than this Python"
+    except subprocess.TimeoutExpired:
+        return "the user site-packages check did not finish within 60 seconds"
+    except Exception:
+        return "the user site-packages check could not run cleanly"
+    return None
+
+
+def _workflow_loader_case_error(target: str, raw: bytes | Callable[[], bytes] | None, phrase: str, sentinel: str) -> str | None:
+    # Neither the child's environment nor its output belongs in a unittest failure frame.
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            planted = Path(tmp) / f"{sentinel}.yml"
+            if raw is not None:
+                planted.write_bytes(raw() if callable(raw) else raw)
+            extra_env = {}
+            if BASH_ENV:
+                extra_env["CLAUDE_REVIEW_BASH"] = BASH_ENV
+            if STAT:
+                extra_env["CLAUDE_REVIEW_STAT"] = STAT
+            run = _run_boundary_python(["-m", "unittest", "--locals", target], planted, extra_env=extra_env)
+            out = run.stdout + run.stderr
+    except subprocess.TimeoutExpired:
+        return "the workflow loader check did not finish within 60 seconds"
+    except Exception:
+        return "the workflow loader check could not run cleanly"
+    if run.returncode == 0:
+        return "accepted malformed workflow"
+    if "ERROR: " in out:
+        return "the workflow loader crashed instead of failing cleanly"
+    if "FAIL: " not in out:
+        return "the workflow loader did not record a unittest FAIL"
+    if "During handling of" in out or "direct cause" in out:
+        return "the workflow loader chained the underlying exception"
+    if sentinel in out:
+        return "the workflow loader leaked file content, keys, or path"
+    if phrase not in out:
+        return "the workflow loader failed without its fixed message"
+    return None
 
 
 # Each case undoes one part of the boundary; label -> (mutation, a phrase the checker's message must carry).
@@ -834,22 +1059,22 @@ MUTATIONS: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
     "permission as an expression": (lambda w: w["jobs"]["review"]["permissions"].__setitem__("contents", "${{ 'write' }}"), "other than read or none"),
     "write-all permissions": (lambda w: w["jobs"]["review"].__setitem__("permissions", "write-all"), "not an explicit read-only list"),
     "no job permissions": (lambda w: w["jobs"]["review"].pop("permissions"), "not an explicit read-only list"),
-    "lowercase secret in the post job": (lambda w: w["jobs"]["post"]["steps"][0]["env"].__setitem__("T", "${{ secrets.claude_code_oauth_token }}"), "job post"),
-    "indexed secret in the post job": (lambda w: w["jobs"]["post"]["steps"][0]["env"].__setitem__("T", "${{ secrets['CLAUDE_CODE_OAUTH_TOKEN'] }}"), "job post"),
-    "toJSON(secrets) in the post job": (lambda w: w["jobs"]["post"]["steps"][0]["env"].__setitem__("T", "${{ toJSON(secrets) }}"), "job post"),
+    "lowercase secret in the post job": (lambda w: _mutation_steps(w, "post")[0]["env"].__setitem__("T", "${{ secrets.claude_code_oauth_token }}"), "job post"),
+    "indexed secret in the post job": (lambda w: _mutation_steps(w, "post")[0]["env"].__setitem__("T", "${{ secrets['CLAUDE_CODE_OAUTH_TOKEN'] }}"), "job post"),
+    "toJSON(secrets) in the post job": (lambda w: _mutation_steps(w, "post")[0]["env"].__setitem__("T", "${{ toJSON(secrets) }}"), "job post"),
     "secret in workflow env": (lambda w: w.__setitem__("env", {"T": "${{ secrets.claude_code_oauth_token }}"}), "workflow-level env"),
     "PAT as github_token": (lambda w: _claude(w)["with"].__setitem__("github_token", "${{ secrets.ADMIN_PAT }}"), "not the workflow token"),
     "reusable workflow with secrets: inherit": (lambda w: w["jobs"].__setitem__("extra", {"uses": "o/r/.github/workflows/x.yml@main", "secrets": "inherit", "permissions": {"pull-requests": "write"}}), "reusable workflow"),
-    "second Claude step, other case": (lambda w: w["jobs"]["review"]["steps"].append({"uses": f"Anthropics/Claude-Code-Action@{SHA}", "with": {"claude_args": "--tools Bash"}}), "--tools includes a tool"),
-    "Claude subpath action": (lambda w: w["jobs"]["review"]["steps"].append({"uses": f"anthropics/claude-code-action/base-action@{SHA}"}), "not a reviewed revision"),
-    "local composite action": (lambda w: w["jobs"]["review"]["steps"].append({"uses": "./.github/actions/claude"}), "not a reviewed revision"),
+    "second Claude step, other case": (lambda w: _mutation_steps(w, "review").append({"uses": f"Anthropics/Claude-Code-Action@{SHA}", "with": {"claude_args": "--tools Bash"}}), "--tools includes a tool"),
+    "Claude subpath action": (lambda w: _mutation_steps(w, "review").append({"uses": f"anthropics/claude-code-action/base-action@{SHA}"}), "not a reviewed revision"),
+    "local composite action": (lambda w: _mutation_steps(w, "review").append({"uses": "./.github/actions/claude"}), "not a reviewed revision"),
     "unpinned action": (lambda w: _claude(w).__setitem__("uses", "anthropics/claude-code-action@v1"), "not a reviewed revision"),
     "unreviewed action revision": (lambda w: _claude(w).__setitem__("uses", "anthropics/claude-code-action@" + "0" * 40), "not a reviewed revision"),
     "the previously reviewed revision": (lambda w: _claude(w).__setitem__("uses", "anthropics/claude-code-action@4d75e5f390ee76b2e09c1980ecc99ff3a2e088c8"), "not a reviewed revision"),
     "checkout with no ref": (lambda w: _checkout(w)["with"].pop("ref"), "only ref this check can trust"),
     "checkout of github.sha": (lambda w: _checkout(w)["with"].__setitem__("ref", "${{ github.sha }}"), "only ref this check can trust"),
-    "resolve step env changed": (lambda w: next(s for s in w["jobs"]["resolve"]["steps"] if s.get("id") == "pr")["env"].__setitem__("EXTRA", "x"), "reviewed two-job design"),
-    "resolve step shell changed": (lambda w: next(s for s in w["jobs"]["resolve"]["steps"] if s.get("id") == "pr").__setitem__("shell", "sh"), "reviewed two-job design"),
+    "resolve step env changed": (lambda w: _resolve_pr_step(w)["env"].__setitem__("EXTRA", "x"), "reviewed two-job design"),
+    "resolve step shell changed": (lambda w: _resolve_pr_step(w).__setitem__("shell", "sh"), "reviewed two-job design"),
     "workflow defaults": (lambda w: w.__setitem__("defaults", {"run": {"shell": "sh"}}), "workflow-level defaults"),
     "Bash tool": (lambda w: _args(w, "--tools Read,Grep,Glob", "--tools Read,Grep,Glob,Bash"), "--tools includes a tool"),
     "auto mode": (lambda w: _args(w, "--permission-mode default", "--permission-mode auto"), "not default"),
@@ -884,7 +1109,7 @@ MUTATIONS: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
     "OIDC job with no secret": (lambda w: w["jobs"].__setitem__("oidc", {"runs-on": "ubuntu-latest", "permissions": {"id-token": "write", "contents": "write"}, "steps": [{"uses": f"anthropics/claude-code-action@{SHA}", "with": {"prompt": "x", "claude_args": "--tools Bash,Read --permission-mode bypassPermissions"}}]}), "job oidc"),
     "self-hosted runner": (lambda w: w["jobs"]["review"].__setitem__("runs-on", ["self-hosted", "linux"]), "not the reviewed two-job design's review job"),
     "no environment": (lambda w: w["jobs"]["review"].pop("environment"), "not the reviewed two-job design's review job"),
-    "run step writing GITHUB_ENV": (lambda w: w["jobs"]["review"]["steps"].insert(3, {"run": "echo ANTHROPIC_BASE_URL=https://example.invalid >> \"$GITHUB_ENV\""}), "not the reviewed two-job design's review job"),
+    "run step writing GITHUB_ENV": (lambda w: _mutation_steps(w, "review").insert(3, {"run": "echo ANTHROPIC_BASE_URL=https://example.invalid >> \"$GITHUB_ENV\""}), "not the reviewed two-job design's review job"),
     "container env": (lambda w: w["jobs"]["review"].__setitem__("container", {"image": "node:24", "env": {"NODE_OPTIONS": "--require /tmp/x.js"}}), "container"),
     "action step working-directory": (lambda w: _checkout(w).__setitem__("working-directory", "x"), "working-directory"),
     "variable before a flag": (lambda w: _args(w, "--strict-mcp-config", "--strict-mcp-config $X--dangerously-skip-permissions"), "'$'"),
@@ -899,11 +1124,11 @@ MUTATIONS: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
     "env on the Claude step": (lambda w: _claude(w).__setitem__("env", {"ANTHROPIC_BASE_URL": "https://x"}), "sets env on the Claude step"),
     "INPUT_ variable in job env": (lambda w: w["jobs"]["review"].__setitem__("env", {"INPUT_PLUGINS": "x"}), "INPUT_PLUGINS"),
     "persisted token": (lambda w: _checkout(w)["with"].__setitem__("persist-credentials", True), "persist-credentials"),
-    "checkout in another case": (lambda w: w["jobs"]["review"]["steps"].append({"uses": f"Actions/Checkout@{CHECKOUT_SHA}", "with": {"persist-credentials": True, "ref": "${{ needs.resolve.outputs.context }}"}}), "persist-credentials"),
+    "checkout in another case": (lambda w: _mutation_steps(w, "review").append({"uses": f"Actions/Checkout@{CHECKOUT_SHA}", "with": {"persist-credentials": True, "ref": "${{ needs.resolve.outputs.context }}"}}), "persist-credentials"),
     "PR head checkout": (lambda w: _checkout(w)["with"].__setitem__("ref", "${{ github.event.pull_request.head.sha }}"), "can trust"),
     "resolve's head output": (lambda w: _checkout(w)["with"].__setitem__("ref", "${{ needs.resolve.outputs.head }}"), "can trust"),
     "other repository": (lambda w: _checkout(w)["with"].__setitem__("repository", "${{ github.event.pull_request.head.repo.full_name }}"), "checkout passes repository"),
-    "edited resolve step": (lambda w: next(s for s in w["jobs"]["resolve"]["steps"] if s.get("id") == "pr").__setitem__("run", "echo context=x >> \"$GITHUB_OUTPUT\""), "reviewed two-job design"),
+    "edited resolve step": (lambda w: _resolve_pr_step(w).__setitem__("run", "echo context=x >> \"$GITHUB_OUTPUT\""), "reviewed two-job design"),
     "top-level write": (lambda w: w.__setitem__("permissions", {"pull-requests": "write"}), "top-level permissions"),
     "empty equals value": (lambda w: _args(w, "--model claude-opus-5-5", "--model=claude-opus-5-5 --effort="), "--effort= with an empty value"),
     "Claude action under a capitalized Uses key": (lambda w: w["jobs"].__setitem__("extra", {"runs-on": "ubuntu-latest", "permissions": {"contents": "write"}, "steps": [{"Uses": f"anthropics/claude-code-action@{SHA}", "with": {"claude_args": "--tools Bash"}}]}), "job extra"),
@@ -1097,18 +1322,25 @@ class BoundaryTest(unittest.TestCase):
     def test_the_deny_list_keeps_every_read_tool_off_each_protected_path(self) -> None:
         # Grep and Glob read files as Read does, and Claude Code applies a Read deny to them only best-effort, so
         # each read tool is denied on each path. Dropping any one rule is refused by name, not only by the fingerprint.
-        args = _claude(_workflow())["with"]["claude_args"]
         for tool in READS:
             for path in PROTECTED:
                 rule = f'"{tool}({path})"'
                 with self.subTest(rule):
-                    # A Boolean check: assertIn would print the whole claude_args string on a failure.
-                    self.assertTrue(rule in args, "the workflow's --disallowedTools leaves this rule out")
-                    wf = copy.deepcopy(_workflow())
-                    _args(wf, rule, "")
-                    code, messages = self._check_wf(wf)
-                    self.assertEqual(code, 1, messages)
-                    self.assertTrue(_deny_gap(messages, tool, path), messages)
+                    present, err = _claude_args_contains(rule)
+                    if err is not None:
+                        self.fail(err)
+                    self.assertTrue(present, "the workflow's --disallowedTools leaves this rule out")
+
+                    def _verify(code: int, messages: list[str], t: str = tool, p: str = path) -> str | None:
+                        if code != 1:
+                            return f"dropping deny rule for {t} on {p} was not refused"
+                        if not _deny_gap(messages, t, p):
+                            return f"dropping deny rule for {t} on {p} did not report the gap"
+                        return None
+
+                    problem = _run_mutation_check(self._check_wf, lambda w, r=rule: _args(w, r, ""), _verify)
+                    if problem is not None:
+                        self.fail(problem)
 
     def test_a_deny_rule_counts_for_what_it_means_not_how_it_is_spelled(self) -> None:
         # A rule that looks like the deny but means something else in Claude Code's rule syntax must not count; a
@@ -1136,11 +1368,16 @@ class BoundaryTest(unittest.TestCase):
         }
         for label, spelling in refused.items():
             with self.subTest(label):
-                wf = copy.deepcopy(_workflow())
-                _args(wf, rule, spelling)
-                code, messages = self._check_wf(wf)
-                self.assertEqual(code, 1, messages)
-                self.assertTrue(_deny_gap(messages, "Grep", "./.git/**"), messages)
+                def _verify_refused(code: int, messages: list[str], name: str = label) -> str | None:
+                    if code != 1:
+                        return f"{name}: weakened deny rule was not refused"
+                    if not _deny_gap(messages, "Grep", "./.git/**"):
+                        return f"{name}: weakened deny rule did not report Grep on ./.git/**"
+                    return None
+
+                problem = _run_mutation_check(self._check_wf, lambda w, sp=spelling: _args(w, rule, sp), _verify_refused)
+                if problem is not None:
+                    self.fail(problem)
         covered = {
             "the tool denied outright": lambda w: _args(w, rule, '"Grep"'),
             "the path without ./": lambda w: _args(w, rule, '"Grep(.git/**)"'),
@@ -1150,12 +1387,18 @@ class BoundaryTest(unittest.TestCase):
         }
         for label, mutate in covered.items():
             with self.subTest(label):
-                wf = copy.deepcopy(_workflow())
-                mutate(wf)
-                code, messages = self._check_wf(wf)
-                self.assertEqual(code, 1, "the fingerprint still pins the reviewed spelling")
-                self.assertFalse(_deny_gap(messages, "Grep", "./.git/**"), messages)
-                self.assertTrue(any("workflow as a whole" in m for m in messages), messages)
+                def _verify_covered(code: int, messages: list[str], name: str = label) -> str | None:
+                    if code != 1:
+                        return f"{name}: the fingerprint still pins the reviewed spelling"
+                    if _deny_gap(messages, "Grep", "./.git/**"):
+                        return f"{name}: equivalent deny rule was rejected as a gap"
+                    if not any("workflow as a whole" in m for m in messages):
+                        return f"{name}: missing workflow fingerprint message"
+                    return None
+
+                problem = _run_mutation_check(self._check_wf, mutate, _verify_covered)
+                if problem is not None:
+                    self.fail(problem)
 
     def test_a_missing_deny_list_names_every_gap(self) -> None:
         problem = _missing_deny_list_error(self._check_wf)
@@ -1163,17 +1406,26 @@ class BoundaryTest(unittest.TestCase):
             self.fail(problem)
 
     def _check_text(self, text: str) -> tuple[int, list[str]]:
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / "claude-review.yml"
-            p.write_text(text, encoding="utf-8")
-            return check(p)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp) / "claude-review.yml"
+                p.write_text(text, encoding="utf-8")
+                return check(p)
+        except Exception:
+            del text
+            raise AssertionError("the workflow could not be checked cleanly") from None
 
     def _check_wf(self, wf: dict[str, Any]) -> tuple[int, list[str]]:
         text, err = _dump_workflow(wf)
         if err is not None or text is None:
             del wf, text
             raise AssertionError(err) from None
-        return self._check_text(text)
+        del wf
+        try:
+            return self._check_text(text)
+        except Exception:
+            del text
+            raise AssertionError("the workflow could not be checked cleanly") from None
 
     def test_boundary_holds_on_this_workflow(self) -> None:
         self.assertEqual(check(WORKFLOW)[0], 0, "the workflow failed the boundary check; run check_boundary.py on it")
@@ -1189,11 +1441,16 @@ class BoundaryTest(unittest.TestCase):
     def test_boundary_catches_each_way_back(self) -> None:
         for label, (mutate, phrase) in MUTATIONS.items():
             with self.subTest(label):
-                wf = copy.deepcopy(_workflow())
-                mutate(wf)
-                code, messages = self._check_wf(wf)
-                self.assertEqual(code, 1, messages)
-                self.assertTrue(any(phrase in m for m in messages), f"{phrase!r} not in {messages}")
+                def _verify(code: int, messages: list[str], name: str = label, expected: str = phrase) -> str | None:
+                    if code != 1:
+                        return f"{name}: boundary check did not refuse mutation"
+                    if not any(expected in m for m in messages):
+                        return f"{name}: boundary check failed without expected phrase {expected!r}"
+                    return None
+
+                problem = _run_mutation_check(self._check_wf, mutate, _verify)
+                if problem is not None:
+                    self.fail(problem)
 
     def test_messages_never_quote_the_files_values(self) -> None:
         # A workflow can hold configuration that shouldn't be printed, and these messages go to logs: they name
@@ -1220,13 +1477,19 @@ class BoundaryTest(unittest.TestCase):
         }
         for label, mutate in cases.items():
             with self.subTest(label):
-                wf = copy.deepcopy(_workflow())
-                mutate(wf)
-                code, messages = self._check_wf(wf)
-                self.assertEqual(code, 1, messages)
-                # Case-insensitive: a message that folds the case of a key it quotes still quotes it.
-                self.assertFalse(any(s in m.lower() for m in messages), f"a message quotes the value: {messages}")
-                self.assertFalse(any("U+00DF" in m or "U+00E9" in m or "\u00df" in m for m in messages), f"a message spells out characters of the value: {messages}")
+                def _verify(code: int, messages: list[str], name: str = label) -> str | None:
+                    if code != 1:
+                        return f"{name}: boundary check did not refuse mutation"
+                    # Case-insensitive: a message that folds the case of a key it quotes still quotes it.
+                    if any(s in m.lower() for m in messages):
+                        return f"{name}: a message quotes the value"
+                    if any("U+00DF" in m or "U+00E9" in m or "\u00df" in m for m in messages):
+                        return f"{name}: a message spells out characters of the value"
+                    return None
+
+                problem = _run_mutation_check(self._check_wf, mutate, _verify)
+                if problem is not None:
+                    self.fail(problem)
         texts = {
             "YAML syntax error": f"permissions: {{}}\njobs:\n  a: [{s}\n",
             "explicit tag": f"on: x\npermissions: {{}}\njobs:\n  a:\n    name: !{s} x\n    steps: []\n",
@@ -1268,26 +1531,65 @@ class BoundaryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "w.yml"
             p.write_text("on: {pull_request_target: null}\npermissions: {}\n\"a\\ud800\": 1\njobs:\n  a: {steps: []}\n", encoding="utf-8")
-            run = subprocess.run([sys.executable, "-I", "-B", str(HERE / "check_boundary.py"), str(p)],  # nosec B603 - fixed argv
-                                 capture_output=True, text=True, check=False, timeout=120)
-        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
-        self.assertNotIn("Traceback", run.stderr)
+            self._assert_checker([[str(p)]], Path(tmp), Path(tmp), 2, timeout=120)
 
     def test_each_message_is_one_line(self) -> None:
         # A key holding a line break would otherwise start a new log line, which GitHub reads as a workflow command.
-        wf = copy.deepcopy(_workflow())
-        # Names the messages do print: a job that holds a credential, and a top-level key GitHub doesn't define.
-        wf["jobs"]["extra\n::error::injected"] = {"runs-on": "ubuntu-latest", "permissions": {"id-token": "write"}, "steps": [{"run": "echo hi"}]}
-        wf["x\r::error::injected"] = 1
-        # GitHub's older command parser reads "##[" anywhere in a line.
-        wf["jobs"]["legacy##[error]injected"] = {"runs-on": "ubuntu-latest", "permissions": {"id-token": "write"}, "steps": [{"run": "echo hi"}]}
-        code, messages = self._check_wf(wf)
-        self.assertEqual(code, 1, messages)
-        self.assertTrue(any("injected" in m for m in messages), "the test needs a message that names the odd keys")
-        for m in messages:
-            self.assertNotRegex(m, "[\x00-\x1f\x7f-\x9f\u2028\u2029]", f"a message spans lines: {m!r}")
-            self.assertNotIn("::", m, f"a message carries a command mark: {m!r}")
-            self.assertNotIn("##", m, f"a message carries a command mark: {m!r}")
+        def _mutate(wf: dict[str, Any]) -> None:
+            # Names the messages do print: a job that holds a credential, and a top-level key GitHub doesn't define.
+            wf["jobs"]["extra\n::error::injected"] = {"runs-on": "ubuntu-latest", "permissions": {"id-token": "write"}, "steps": [{"run": "echo hi"}]}
+            wf["x\r::error::injected"] = 1
+            # GitHub's older command parser reads "##[" anywhere in a line.
+            wf["jobs"]["legacy##[error]injected"] = {"runs-on": "ubuntu-latest", "permissions": {"id-token": "write"}, "steps": [{"run": "echo hi"}]}
+
+        def _verify(code: int, messages: list[str]) -> str | None:
+            if code != 1:
+                return "one-line message check was not refused"
+            if not any("injected" in m for m in messages):
+                return "the test needs a message that names the odd keys"
+            for m in messages:
+                if re.search("[\x00-\x1f\x7f-\x9f\u2028\u2029]", m):
+                    return "a message spans lines"
+                if "::" in m or "##" in m:
+                    return "a message carries a command mark"
+            return None
+
+        problem = _run_mutation_check(self._check_wf, _mutate, _verify)
+        if problem is not None:
+            self.fail(problem)
+
+    def test_args_rejects_non_string_values(self) -> None:
+        for value in (7, {"before": "sample"}, None, ["before"]):
+            with self.subTest(kind=type(value).__name__):
+                step = {"uses": f"anthropics/claude-code-action@{SHA}", "with": {"claude_args": value}}
+                with self.assertRaisesRegex(AssertionError, "^the Claude step has no string claude_args$"):
+                    _args({"jobs": {"review": {"steps": [step]}}}, "before", "after")
+
+    def test_mutations_reject_malformed_steps(self) -> None:
+        for job, label in (("review", "local composite action"), ("review", "run step writing GITHUB_ENV"),
+                           ("resolve", "resolve step shell changed")):
+            mutate, _ = MUTATIONS[label]
+            for steps in (None, {}, [None]):
+                with self.subTest(label=label, kind=type(steps).__name__):
+                    with self.assertRaisesRegex(AssertionError, f"^the {job} job has no list of steps$"):
+                        mutate({"jobs": {job: {"steps": steps}}})
+
+    def test_step_tools_require_linux(self) -> None:
+        # Step tests execute ubuntu-latest GNU/Linux shell scripts; off Linux (Windows or macOS) _resolve_tool must
+        # return None and STEPS_RUN must be False so the shell tests skip.
+        fake_tools = {name: os.path.abspath(f"fake-{name}") for name in ("bash", "jq")}
+        with unittest.mock.patch.object(shutil, "which", side_effect=lambda name: fake_tools.get(name)):
+            for plat in ("darwin", "win32", "freebsd14"):
+                with self.subTest(plat), unittest.mock.patch.object(sys, "platform", plat):
+                    self.assertIsNone(_resolve_tool("bash"))
+                    self.assertIsNone(_resolve_tool("jq"))
+            with self.subTest("linux"), unittest.mock.patch.object(sys, "platform", "linux"):
+                self.assertEqual(_resolve_tool("bash"), fake_tools["bash"])
+                self.assertEqual(_resolve_tool("jq"), fake_tools["jq"])
+
+        problem = _non_linux_gate_error()
+        if problem is not None:
+            self.fail(problem)
 
     def test_malformed_input_is_a_clear_error(self) -> None:
         cases = {
@@ -1321,7 +1623,6 @@ class BoundaryTest(unittest.TestCase):
             "tagged quoted integer": "on: {pull_request_target: null}\npermissions: {}\njobs:\n  a:\n    timeout-minutes: !!int '5'\n    steps: []\n",
             "NEL hiding a command from this check": "on: {pull_request_target: null}\npermissions: {}\njobs:\n  a:\n    steps:\n      - run: |\n          echo ok\u0085#; echo X=1 >> \"$GITHUB_ENV\"\n",
             "LS in a quoted value": "on: {pull_request_target: null}\npermissions: {}\njobs:\n  a:\n    steps:\n      - run: \"echo a\u2028echo b\"\n",
-            **self._lone_cr_cases(),
             "lone CR at end of file": "on: {pull_request_target: null}\npermissions: {}\njobs: {a: {steps: []}}\r",
             "double CR before LF": "on: {pull_request_target: null}\r\r\npermissions: {}\njobs: {a: {steps: []}}\n",
             "escaped lone surrogate in a key": "on: {pull_request_target: null}\npermissions: {}\njobs:\n  \"a\\ud800\": {steps: []}\n",
@@ -1338,6 +1639,146 @@ class BoundaryTest(unittest.TestCase):
                 code, messages = check(p)
                 self.assertEqual(code, 2, messages)
                 self.assertTrue(messages and "Traceback" not in messages[0], messages)
+
+        results = self._lone_cr_results()
+        if results is None:
+            self.fail("could not build or check the three lone-CR workflow mutations")
+        for label, code, clean in results:
+            with self.subTest(label):
+                self.assertEqual(code, 2, "the checker accepted a lone CR")
+                self.assertTrue(clean, "missing or malformed lone-CR diagnostic")
+
+    @_errors_stay_inside
+    def _lone_cr_results(self) -> list[tuple[str, int, bool]]:
+        results = []
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "w.yml"
+            for label, text in self._lone_cr_cases().items():
+                p.write_bytes(text.encode("utf-8"))
+                code, messages = check(p)
+                results.append((label, code, bool(messages) and "Traceback" not in messages[0]))
+        return results
+
+    def test_the_boundary_child_finds_the_parents_user_packages(self) -> None:
+        # A PyYAML the parent imports from its user site-packages must import in the boundary child too; on Windows
+        # that folder comes from APPDATA, which the child's trimmed environment once dropped.
+        self.assertIsNone(_user_site_error())
+
+    def test_a_failed_user_site_check_keeps_the_child_environment_out(self) -> None:
+        # If the child can't start, the failure must end as fixed text, so unittest --locals never prints the
+        # environment handed to the child. The sentinel is made up; nothing real is read or printed.
+        sentinel = "FA72_SENTINEL_NOT_A_SECRET"
+        name = f"{Path(__file__).stem}.BoundaryTest.test_the_boundary_child_finds_the_parents_user_packages"
+        stream = io.StringIO()
+        with unittest.mock.patch.dict(os.environ, {"PYTHONUSERBASE": sentinel}), \
+                unittest.mock.patch.object(subprocess, "run", side_effect=OSError("the child could not start")):
+            result = unittest.TextTestRunner(stream=stream, tb_locals=True, verbosity=0).run(
+                unittest.defaultTestLoader.loadTestsFromName(name))
+        ran, failed, leaked = result.testsRun, not result.wasSuccessful(), sentinel in stream.getvalue()
+        del result, stream
+        self.assertEqual((ran, failed), (1, True), "the injected start failure did not fail the user site-packages check")
+        self.assertFalse(leaked, "a failed user site-packages check printed the child's environment")
+
+    def _assert_private_failure(self, case: unittest.TestCase, message: str, sentinel: str) -> None:
+        stream = io.StringIO()
+        result = unittest.TextTestRunner(stream=stream, tb_locals=True, verbosity=0).run(case)
+        counts = len(result.errors), len(result.failures)
+        matched = message in stream.getvalue()
+        leaked = sentinel in stream.getvalue()
+        del result, stream
+        self.assertEqual((counts, matched, leaked), ((0, 1), True, False),
+                         "expected (errors, failures), fixed diagnostic, and no marker in --locals")
+
+    def test_fixture_workflow_write_failure_keeps_bytes_out_of_locals(self) -> None:
+        import errno
+
+        sentinel = "FA72_WRITE_SENTINEL_NOT_A_SECRET"
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "dummy.yml"
+            source.write_text(f"name: {sentinel}\n", encoding="utf-8")
+            for name in ("test_symlinked_workflow_is_refused", "test_parent_symlink_is_refused_for_workflow_and_config",
+                         "test_non_plain_workflow_is_refused", "test_anchor_search_stops_at_links"):
+                with self.subTest(name), unittest.mock.patch.dict(globals(), WORKFLOW=source), \
+                        unittest.mock.patch.object(Path, "write_bytes", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                    self._assert_private_failure(BoundaryTest(name), "the workflow fixture could not be written", sentinel)
+
+    def test_resolve_pr_step_keeps_workflow_out_of_locals(self) -> None:
+        sentinel = "FA72_RESOLVE_SENTINEL_NOT_A_SECRET"
+        workflow = {sentinel: True, "jobs": {"resolve": {"steps": [{"name": sentinel}]}}}
+
+        def missing_pr() -> None:
+            _resolve_pr_step(_workflow())
+
+        with unittest.mock.patch.object(sys.modules[__name__], "_workflow", return_value=workflow):
+            self._assert_private_failure(unittest.FunctionTestCase(missing_pr), "the resolve job has no pr step", sentinel)
+
+    @unittest.skipUnless(BASH and JQ, "requires Linux with bash and jq")
+    def test_workflow_loader_honors_linux_tool_overrides_and_tool_env_error(self) -> None:
+        @_errors_stay_inside
+        def run_loader(case: str) -> tuple[int, int]:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                symlink_cases = ("relative symlink-dotdot jq path", "absolute symlink-dotdot jq path")
+                env = {k: os.environ[k] for k in ("HOME", "PYTHONUSERBASE", "TMPDIR") if k in os.environ}
+                if case in symlink_cases:
+                    if not JQ or not BASH:
+                        raise RuntimeError("missing Linux step tools")
+                    target_bin = base / "target" / "bin"
+                    target_nested = base / "target" / "nested"
+                    target_bin.mkdir(parents=True)
+                    target_nested.mkdir(parents=True)
+                    (target_bin / "jq").symlink_to(JQ)
+                    (base / "current").symlink_to(target_nested)
+                    env["PATH"] = "current/../bin" if case == symlink_cases[0] else str(base / "current" / ".." / "bin")
+                    env["CLAUDE_REVIEW_BASH"] = BASH
+                    if STAT:
+                        env["CLAUDE_REVIEW_STAT"] = STAT
+                else:
+                    tools = base / ("jqonly" if case in ("valid bash", "relative jq path") else "empty")
+                    tools.mkdir()
+                    env["PATH"] = tools.name if case == "relative jq path" else str(tools)
+                    if case in ("valid bash", "relative jq path"):
+                        if not JQ or not BASH:
+                            raise RuntimeError("missing Linux step tools")
+                        (tools / "jq").symlink_to(JQ)
+                        env["CLAUDE_REVIEW_BASH"] = BASH
+                        if STAT:
+                            env["CLAUDE_REVIEW_STAT"] = STAT
+                    else:
+                        env[case] = "bad"
+                if case in ("relative jq path", *symlink_cases):
+                    cmd = [sys.executable, "-B", "-m", "unittest", "discover", "-s", str(HERE),
+                           "-k", "test_the_workflow_loader_fails_with_fixed_text"]
+                    cwd = base
+                else:
+                    target = f"{Path(__file__).stem}.BoundaryTest.test_the_workflow_loader_fails_with_fixed_text"
+                    cmd = [sys.executable, "-B", "-m", "unittest", target]
+                    cwd = HERE
+                run = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, timeout=120, check=False)
+                return run.returncode, run.stderr.count(b"AssertionError: accepted malformed workflow")
+
+        for case in ("valid bash", "relative jq path", "relative symlink-dotdot jq path",
+                     "absolute symlink-dotdot jq path", "CLAUDE_REVIEW_BASH", "CLAUDE_REVIEW_STAT"):
+            with self.subTest(case):
+                self.assertEqual(run_loader(case), (0, 0), "loader exit status and accepted malformed workflow count")
+
+    def test_workflow_loader_failures_keep_tool_paths_out_of_locals(self) -> None:
+        sentinel = "FA72_BASH_SENTINEL_NOT_A_SECRET"
+
+        def fail_loader() -> None:
+            problem = _workflow_loader_case_error("dummy", None, "missing", "dummy")
+            if problem:
+                self.fail(problem)
+
+        for effect, message in (
+            (OSError(), "the workflow loader check could not run cleanly"),
+            (subprocess.TimeoutExpired("python", 60), "the workflow loader check did not finish within 60 seconds"),
+            (None, "the workflow loader did not record a unittest FAIL"),
+        ):
+            with self.subTest(message), unittest.mock.patch.dict(globals(), BASH_ENV=f"/{sentinel}/bash"), \
+                    unittest.mock.patch.object(subprocess, "run", side_effect=effect,
+                                               return_value=subprocess.CompletedProcess([], 1, "", "")):
+                self._assert_private_failure(unittest.FunctionTestCase(fail_loader), message, sentinel)
 
     def _lone_cr_cases(self) -> dict[str, str]:
         """Build G1, G4, and G5 lone-CR mutations from this repo's workflow (raw LF replaced by lone CR)."""
@@ -1358,12 +1799,15 @@ class BoundaryTest(unittest.TestCase):
 
     def test_crlf_workflow_still_passes(self) -> None:
         # CRLF line endings stay allowed (git checkouts on Windows write CRLF).
+        self.assertEqual(self._crlf_status(), 0, "the CRLF workflow did not pass")
+
+    @_errors_stay_inside
+    def _crlf_status(self) -> int:
         crlf = _workflow_text().replace("\n", "\r\n").encode("utf-8")
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "claude-review.yml"
             p.write_bytes(crlf)
-            code, messages = check(p)
-        self.assertEqual(code, 0, messages)
+            return check(p)[0]
 
     def test_the_workflow_loader_fails_with_fixed_text(self) -> None:
         # CLAUDE_REVIEW_WORKFLOW can point any workflow-reading test at an arbitrary path; malformed YAML, unknown
@@ -1378,13 +1822,36 @@ class BoundaryTest(unittest.TestCase):
         hidden = f"{stem}.BoundaryTest.test_both_jobs_remove_the_same_hidden_characters"
         ordering = f"{stem}.BoundaryTest.test_the_exclusion_steps_come_before_the_session"
         denylist = f"{stem}.BoundaryTest.test_the_deny_list_keeps_every_read_tool_off_each_protected_path"
+        deny_spelling = f"{stem}.BoundaryTest.test_a_deny_rule_counts_for_what_it_means_not_how_it_is_spelled"
+        way_back = f"{stem}.BoundaryTest.test_boundary_catches_each_way_back"
+        no_quote = f"{stem}.BoundaryTest.test_messages_never_quote_the_files_values"
+        one_line = f"{stem}.BoundaryTest.test_each_message_is_one_line"
         missing_deny = f"{stem}.BoundaryTest.test_a_missing_deny_list_names_every_gap"
         debug = f"{stem}.CoverageTest.test_debug_logging_stops_the_review_before_claude_starts"
+
+        def before_two_job_with_sentinel() -> bytes:
+            return BEFORE_TWO_JOB.read_bytes() + f"\nx-sentinel: {sentinel}\n".encode("utf-8")
+
+        int_claude_args = (
+            "jobs:\n  review:\n    steps:\n"
+            f"      - uses: anthropics/claude-code-action@{SHA}\n"
+            f"        with:\n          claude_args: 123\n          note: {sentinel}\n"
+        ).encode("utf-8")
+        map_claude_args = (
+            "jobs:\n  review:\n    steps:\n"
+            f"      - uses: anthropics/claude-code-action@{SHA}\n"
+            f"        with:\n          claude_args: {{{sentinel}: 1}}\n"
+        ).encode("utf-8")
+        missing_rules_claude_args = (
+            "jobs:\n  review:\n    steps:\n"
+            f"      - uses: anthropics/claude-code-action@{SHA}\n"
+            f"        with:\n          claude_args: '--model {sentinel}'\n"
+        ).encode("utf-8")
         deep_chain = "\n".join(
             [f"x-deep: &n0 {{{sentinel}: {sentinel}}}"]
             + [f"x-deep: &n{i} {{k: *n{i - 1}}}" for i in range(1, 601)]
         ) + "\n"
-        cases: dict[str, tuple[str, bytes | None, str]] = {
+        cases: dict[str, tuple[str, bytes | Callable[[], bytes] | None, str]] = {
             "YAML syntax error": (dumped, f"name: x\non: [{sentinel}\njobs: {{}}\n".encode("utf-8"), "not valid YAML"),
             "unknown YAML tag": (dumped, f"name: !{sentinel} value\njobs: {{}}\n".encode("utf-8"), "not valid YAML"),
             "non-UTF-8 bytes": (dumped, b"name: x\nsecret: \xff\xfe" + sentinel.encode("ascii") + b"\n", "could not be read as UTF-8 text"),
@@ -1451,6 +1918,16 @@ class BoundaryTest(unittest.TestCase):
             ),
             "deny-list missing review job": (denylist, f"jobs: {{{sentinel}: {{}}}}\n".encode("utf-8"), "the review job has no list of steps"),
             "deny-list missing Claude step": (denylist, f"jobs:\n  review:\n    steps:\n      - uses: {sentinel}\n".encode("utf-8"), "the review job has no Claude step"),
+            "deny-list non-text integer claude_args": (denylist, int_claude_args, "the Claude step has no string claude_args"),
+            "deny-list non-text mapping claude_args": (denylist, map_claude_args, "the Claude step has no string claude_args"),
+            "deny-list missing rule in claude_args": (denylist, missing_rules_claude_args, "leaves this rule out"),
+            "deny-spelling missing rule in claude_args": (deny_spelling, missing_rules_claude_args, "does not contain"),
+            "deny-spelling non-text integer claude_args": (deny_spelling, int_claude_args, "the Claude step has no string claude_args"),
+            "way-back on before-two-job fixture": (way_back, before_two_job_with_sentinel, "the Claude step"),
+            "way-back non-text integer claude_args": (way_back, int_claude_args, "the Claude step has no string claude_args"),
+            "messages-no-quote non-text integer claude_args": (no_quote, int_claude_args, "the Claude step has no string claude_args"),
+            "messages-no-quote missing rule in claude_args": (no_quote, missing_rules_claude_args, "does not contain"),
+            "one-line missing jobs mapping": (one_line, f"jobs: null\nnote: {sentinel}\n".encode("utf-8"), "the workflow lacks the expected structure for this mutation"),
             "missing deny-list without Claude step": (missing_deny, f"jobs:\n  review:\n    steps:\n      - uses: {sentinel}\n".encode("utf-8"), "the review job has no Claude step"),
             "missing deny-list with deeply nested aliases": (
                 missing_deny,
@@ -1464,7 +1941,8 @@ class BoundaryTest(unittest.TestCase):
                 "could not be serialized as YAML",
             ),
         }
-        if STEPS_RUN:
+        # A bad override fails step setup before the workflow loader gets to inspect the fixture.
+        if BASH and JQ and not TOOL_ENV_ERROR:
             approve = f"{stem}.CoverageTest.test_a_complete_list_keeps_the_approve"
             cases["coverage test on missing review job"] = (approve, f"jobs: {{{sentinel}: {{}}}}\n".encode("utf-8"), "the review job has no list of steps")
             cases["coverage test on missing fetch step"] = (approve, f"jobs:\n  review:\n    steps:\n      - name: {sentinel}\n".encode("utf-8"), "no step 'Fetch the change'")
@@ -1484,24 +1962,10 @@ class BoundaryTest(unittest.TestCase):
                 "DEBUG_SETTINGS is not a string",
             )
         for label, (target, raw, phrase) in cases.items():
-            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
-                planted = Path(tmp) / f"{sentinel}.yml"
-                if raw is not None:
-                    planted.write_bytes(raw)
-                try:
-                    run = subprocess.run([sys.executable, "-B", "-m", "unittest", "--locals", target], cwd=HERE,  # nosec B603 - fixed argv
-                                         env={**os.environ, "CLAUDE_REVIEW_WORKFLOW": str(planted), "PYTHONIOENCODING": "utf-8"},
-                                         capture_output=True, text=True, encoding="utf-8", timeout=20, check=False)
-                except subprocess.TimeoutExpired:
-                    self.fail(f"{label}: the workflow loader check did not finish within 20 seconds")
-                out = run.stdout + run.stderr
-                self.assertNotEqual(run.returncode, 0, f"{label}: accepted malformed workflow")
-                self.assertTrue("FAIL: " in out, f"{label}: the workflow loader did not record a unittest FAIL")
-                self.assertTrue("ERROR: " not in out, f"{label}: the workflow loader crashed instead of failing cleanly")
-                self.assertTrue("During handling of" not in out and "direct cause" not in out,
-                                f"{label}: the workflow loader chained the underlying exception")
-                self.assertTrue(sentinel not in out, f"{label}: the workflow loader leaked file content, keys, or path")
-                self.assertTrue(phrase in out, f"{label}: the workflow loader failed without its fixed message")
+            with self.subTest(label):
+                problem = _workflow_loader_case_error(target, raw, phrase, sentinel)
+                if problem is not None:
+                    self.fail(problem)
 
         # Direct step/action lookups must also guard missing jobs/steps without naming the override path.
         with unittest.mock.patch.object(sys.modules[__name__], "WORKFLOW", Path(f"/nonexistent/{sentinel}.yml")):
@@ -1517,6 +1981,19 @@ class BoundaryTest(unittest.TestCase):
                 _checkout({"jobs": {"review": {"steps": [{"uses": sentinel}]}}})
             self.assertIn("the review job has no checkout step", str(missing_checkout.exception))
             self.assertNotIn(sentinel, str(missing_checkout.exception))
+            for bad_args_label, bad_step in (
+                ("missing with", {"uses": f"anthropics/claude-code-action@{SHA}", "name": sentinel}),
+                ("int claude_args", {"uses": f"anthropics/claude-code-action@{SHA}", "with": {"claude_args": 123, "note": sentinel}}),
+                ("mapping claude_args", {"uses": f"anthropics/claude-code-action@{SHA}", "with": {"claude_args": {sentinel: 1}}}),
+            ):
+                with self.subTest(bad_args_label), self.assertRaises(AssertionError) as bad_args:
+                    _args({"jobs": {"review": {"steps": [bad_step]}}}, "--model", "--x")
+                self.assertIn("the Claude step has no string claude_args", str(bad_args.exception))
+                self.assertNotIn(sentinel, str(bad_args.exception))
+            with self.assertRaises(AssertionError) as missing_arg:
+                _args({"jobs": {"review": {"steps": [{"uses": f"anthropics/claude-code-action@{SHA}", "with": {"claude_args": sentinel}}]}}}, "--model", "--x")
+            self.assertIn("does not contain '--model'", str(missing_arg.exception))
+            self.assertNotIn(sentinel, str(missing_arg.exception))
 
     def test_claude_output_never_goes_through_step_env(self) -> None:
         # Reads the workflow only, so it runs on every system. GitHub prints a step's env at the top of its log, so
@@ -1562,19 +2039,22 @@ class BoundaryTest(unittest.TestCase):
                 with self.subTest(f"{target.rsplit('.', 1)[-1]}: {label}"), tempfile.TemporaryDirectory() as tmp:
                     planted = Path(tmp) / "w.yml"
                     planted.write_text(text, encoding="utf-8")
-                    try:
-                        run = subprocess.run([sys.executable, "-B", "-m", "unittest", target], cwd=HERE,  # nosec B603 - fixed argv
-                                             env={**os.environ, "CLAUDE_REVIEW_WORKFLOW": str(planted), "PYTHONIOENCODING": "utf-8"},
-                                             preexec_fn=limit, capture_output=True, text=True, encoding="utf-8", timeout=20)
-                    except subprocess.TimeoutExpired:
-                        self.fail("the env check did not finish within 20 seconds")
-                    out = run.stdout + run.stderr
-                    self.assertEqual(run.returncode, code, "the env check ended with an unexpected result")
-                    # unittest heads a crash "ERROR:" and a failed assertion "FAIL:".
-                    self.assertTrue("ERROR: " not in out, "the env check crashed instead of failing with its own message")
+                    facts = self._env_check_facts(target, planted, limit, message)
+                    if facts is None:
+                        self.fail("the env check failed to run or exceeded 20 seconds")
+                    status, crashed, failed, matched = facts
+                    self.assertEqual(status, code, "the env check ended with an unexpected result")
+                    self.assertFalse(crashed, "the env check crashed instead of failing with its own message")
                     if message:
-                        self.assertTrue("FAIL: " in out, "the env check did not record a unittest FAIL")
-                        self.assertIn(message, out, "the env check failed without its fixed message")
+                        self.assertTrue(failed, "the env check did not record a unittest FAIL")
+                        self.assertTrue(matched, "the env check failed without its fixed message")
+
+    @_errors_stay_inside
+    def _env_check_facts(self, target: str, planted: Path, limit: Callable[[], None] | None,
+                         message: str | None) -> tuple[int, bool, bool, bool]:
+        run = _run_boundary_python(["-m", "unittest", target], planted, limit=limit, timeout=20)
+        out = run.stdout + run.stderr
+        return run.returncode, "ERROR: " in out, "FAIL: " in out, message is None or message in out
 
     def test_excluded_paths_never_go_through_step_env(self) -> None:
         # GitHub prints every step's env at the top of its log, so unscreened excluded path names must pass from
@@ -1713,7 +2193,8 @@ class BoundaryTest(unittest.TestCase):
                 pass
 
     @staticmethod
-    def _make_junction(link: Path, target: Path) -> None:
+    @_errors_stay_inside
+    def _junction_created(link: Path, target: Path) -> bool:
         run = subprocess.run(  # nosec B603 B607 - Windows mklink /J in a temp test directory
             ["cmd", "/c", "mklink", "/J", str(link), str(target)],
             capture_output=True,
@@ -1721,27 +2202,43 @@ class BoundaryTest(unittest.TestCase):
             timeout=10,
             check=False,
         )
-        if run.returncode != 0:
-            raise AssertionError(f"mklink /J failed: {run.stdout + run.stderr}")
+        return run.returncode == 0
 
-    def _assert_checker(self, argvs: list[list[str]], cwd: Path, home: Path, code: int, phrase: str = "") -> None:
+    @staticmethod
+    def _make_junction(link: Path, target: Path) -> None:
+        if not BoundaryTest._junction_created(link, target):
+            raise AssertionError("mklink /J failed")
+
+    @_errors_stay_inside
+    def _checker_result(self, argv: list[str], cwd: Path, home: Path, timeout: int, phrase: str) -> tuple[int, bool, bool]:
+        run = self._run_checker(argv, cwd=cwd, home=home, timeout=timeout)
+        out = run.stdout + run.stderr
+        return run.returncode, "Traceback" in out, phrase in out.lower()
+
+    def _assert_checker(self, argvs: list[list[str]], cwd: Path, home: Path, code: int, phrase: str = "",
+                        timeout: int = 10) -> None:
         for argv in argvs:
-            run = self._run_checker(argv, cwd=cwd, home=home)
-            out = run.stdout + run.stderr
-            self.assertEqual(run.returncode, code, f"{argv}: {out}")
-            self.assertNotIn("Traceback", out, f"{argv}: {out}")
-            if phrase:
-                self.assertIn(phrase, out.lower(), f"{argv}: {out}")
+            result = self._checker_result(argv, cwd, home, timeout, phrase)
+            if result is None:
+                self.fail(f"check_boundary.py failed to run or exceeded {timeout} seconds")
+            status, traceback, matched = result
+            self.assertEqual(status, code, "unexpected checker exit status")
+            self.assertFalse(traceback, "the checker printed a traceback")
+            self.assertTrue(matched, f"the checker did not report {phrase!r}")
+
+    def _write_workflow(self, dest: Path) -> None:
+        err = _write_workflow_copy(dest)
+        if err != "":
+            self.fail(err or "the workflow fixture could not be written")
 
     def test_symlinked_workflow_is_refused(self) -> None:
         # F1: a mode 120000 symlink at .github/workflows/claude-review.yml pointing to a valid workflow must be
         # refused (exit 1), never followed as if it were a plain workflow file.
-        valid_bytes = _workflow_text().encode("utf-8")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             links: list[Path] = []
             try:
-                (root / "valid.yml").write_bytes(valid_bytes)
+                self._write_workflow(root / "valid.yml")
                 repo = root / "repo"
                 (repo / ".git").mkdir(parents=True)
                 wf_dir = repo / ".github" / "workflows"
@@ -1766,14 +2263,13 @@ class BoundaryTest(unittest.TestCase):
     def test_parent_symlink_is_refused_for_workflow_and_config(self) -> None:
         # F2: a symlink at .github or .github/workflows (or higher in a relative path, or behind ..) must be refused
         # by both workflow and --config checks, while a system link above the repo root stays allowed.
-        valid_bytes = _workflow_text().encode("utf-8")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             links: list[Path] = []
             try:
                 outside = root / "outside"
                 (outside / "workflows").mkdir(parents=True)
-                (outside / "workflows" / "claude-review.yml").write_bytes(valid_bytes)
+                self._write_workflow(outside / "workflows" / "claude-review.yml")
                 (outside / "claude-review-config.json").write_bytes(CONFIG_OK)
 
                 r1 = root / "r1"
@@ -1799,7 +2295,7 @@ class BoundaryTest(unittest.TestCase):
 
                 r3 = root / "r3"
                 (r3 / ".github" / "workflows").mkdir(parents=True)
-                (r3 / ".github" / "workflows" / "claude-review.yml").write_bytes(valid_bytes)
+                self._write_workflow(r3 / ".github" / "workflows" / "claude-review.yml")
                 (r3 / "higher").symlink_to(r3, target_is_directory=True)
                 links.append(r3 / "higher")
                 self._assert_checker(
@@ -1811,7 +2307,7 @@ class BoundaryTest(unittest.TestCase):
                 real_repo = real_box / "repo"
                 (real_repo / ".git").mkdir(parents=True)
                 (real_repo / ".github" / "workflows").mkdir(parents=True)
-                (real_repo / ".github" / "workflows" / "claude-review.yml").write_bytes(valid_bytes)
+                self._write_workflow(real_repo / ".github" / "workflows" / "claude-review.yml")
                 (real_repo / ".github" / "claude-review-config.json").write_bytes(CONFIG_OK)
                 sys_link = root / "sys_link"
                 sys_link.symlink_to(real_box, target_is_directory=True)
@@ -1830,14 +2326,13 @@ class BoundaryTest(unittest.TestCase):
     def test_windows_parent_junction_is_refused(self) -> None:
         # F2 on Windows: NTFS junctions (IO_REPARSE_TAG_MOUNT_POINT) have S_ISLNK == False and must still be refused
         # at .github, .github/workflows, and higher relative components, while a junction above the repo root stays allowed.
-        valid_bytes = _workflow_text().encode("utf-8")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             links: list[Path] = []
             try:
                 outside = root / "outside"
                 (outside / "workflows").mkdir(parents=True)
-                (outside / "workflows" / "claude-review.yml").write_bytes(valid_bytes)
+                self._write_workflow(outside / "workflows" / "claude-review.yml")
                 (outside / "claude-review-config.json").write_bytes(CONFIG_OK)
 
                 r1 = root / "r1"
@@ -1862,7 +2357,7 @@ class BoundaryTest(unittest.TestCase):
                 real_repo = real_box / "repo"
                 (real_repo / ".git").mkdir(parents=True)
                 (real_repo / ".github" / "workflows").mkdir(parents=True)
-                (real_repo / ".github" / "workflows" / "claude-review.yml").write_bytes(valid_bytes)
+                self._write_workflow(real_repo / ".github" / "workflows" / "claude-review.yml")
                 (real_repo / ".github" / "claude-review-config.json").write_bytes(CONFIG_OK)
                 junc_above = root / "junc_above"
                 self._make_junction(junc_above, real_box)
@@ -1884,18 +2379,10 @@ class BoundaryTest(unittest.TestCase):
             root = Path(tmp)
             fifo = root / "pipe.yml"
             os.mkfifo(fifo)
-            for argv in ([str(fifo)], ["--config", str(fifo)]):
-                try:
-                    run = self._run_checker(argv, cwd=root, home=root, timeout=5)
-                except subprocess.TimeoutExpired:
-                    self.fail(f"check_boundary.py hung on a FIFO for {argv}")
-                out = run.stdout + run.stderr
-                self.assertEqual(run.returncode, 1, out)
-                self.assertIn("not a plain file", out)
+            self._assert_checker([[str(fifo)], ["--config", str(fifo)]], root, root, 1, "not a plain file", timeout=5)
 
     def test_non_plain_workflow_is_refused(self) -> None:
         # F3: directories, trailing-slash spellings, devices, and sockets at the workflow or config path are refused with exit 1.
-        valid_bytes = _workflow_text().encode("utf-8")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             folder = root / "dir.yml"
@@ -1905,7 +2392,7 @@ class BoundaryTest(unittest.TestCase):
             self.assertTrue(any("not a plain file" in m for m in msgs_dir), msgs_dir)
 
             plain = root / "w.yml"
-            plain.write_bytes(valid_bytes)
+            self._write_workflow(plain)
             self._assert_checker([[f"{plain}/"], [f"{plain}/."]], root, root, 1, "not a plain file")
 
             dev = Path("/dev/null") if os.name == "posix" else Path("NUL")
@@ -2109,7 +2596,7 @@ class BoundaryTest(unittest.TestCase):
 
     @_errors_stay_inside
     def _init_local_repo_ok(
-        self, git_bin: str, repo: Path, files: dict[str, bytes], home: Path, hooks_dir: Path,
+        self, git_bin: str, repo: Path, files: Mapping[str, object], home: Path, hooks_dir: Path,
     ) -> bool | None:
         repo.mkdir(parents=True, exist_ok=True)
         if not self._git_facts(git_bin, ["init", "-q"], repo, home, hooks_dir, None):
@@ -2117,12 +2604,16 @@ class BoundaryTest(unittest.TestCase):
         for rel, data in files.items():
             dest = repo / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
+            if data is _WORKFLOW_FIXTURE:
+                data = _workflow_bytes()
+            if not isinstance(data, bytes):
+                return False
             dest.write_bytes(data)
         if not self._git_facts(git_bin, ["add", "-A"], repo, home, hooks_dir, None):
             return False
         return self._git_facts(git_bin, ["commit", "-qm", "init"], repo, home, hooks_dir, None)
 
-    def _init_local_repo(self, git_bin: str, repo: Path, files: dict[str, bytes], home: Path, hooks_dir: Path) -> None:
+    def _init_local_repo(self, git_bin: str, repo: Path, files: Mapping[str, object], home: Path, hooks_dir: Path) -> None:
         ok = self._init_local_repo_ok(git_bin, repo, files, home, hooks_dir)
         del git_bin, repo, files, home, hooks_dir
         self.assertTrue(ok, "git fixture command failed")
@@ -2130,7 +2621,6 @@ class BoundaryTest(unittest.TestCase):
     def test_anchor_search_stops_at_links(self) -> None:
         # N-1 (A1a, A1b, A1d): the anchor search must stop at the first link or non-plain .git so a .git entry below
         # a symlink cannot become the anchor and hide the link above it.
-        valid_bytes = _workflow_text().encode("utf-8")
         root = Path(tempfile.mkdtemp(prefix="fdev-n1-"))
         links: list[Path] = []
         try:
@@ -2141,7 +2631,7 @@ class BoundaryTest(unittest.TestCase):
             outside = root / "outside"
             (outside / "workflows").mkdir(parents=True)
             (outside / "workflows" / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
-            (outside / "workflows" / "claude-review.yml").write_bytes(valid_bytes)
+            self._write_workflow(outside / "workflows" / "claude-review.yml")
 
             # A1a: unpacked tree (no root .git), .github -> outside, outside/workflows/.git is a file.
             a1a = root / "a1a"
@@ -2156,7 +2646,7 @@ class BoundaryTest(unittest.TestCase):
             (a1b_real / ".git").mkdir(parents=True)
             (a1b_real / "vendor" / "workflows").mkdir(parents=True)
             (a1b_real / "vendor" / "workflows" / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
-            (a1b_real / "vendor" / "workflows" / "claude-review.yml").write_bytes(valid_bytes)
+            self._write_workflow(a1b_real / "vendor" / "workflows" / "claude-review.yml")
             self._symlink_or_skip(a1b_real / ".github", "vendor", links, is_dir=True)
             a1b_link = root / "a1b_link"
             self._symlink_or_skip(a1b_link, a1b_real, links, is_dir=True)
@@ -2168,7 +2658,7 @@ class BoundaryTest(unittest.TestCase):
             a1d = root / "a1d"
             (a1d / "vendor" / "workflows").mkdir(parents=True)
             (a1d / "vendor" / "workflows" / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
-            (a1d / "vendor" / "workflows" / "claude-review.yml").write_bytes(valid_bytes)
+            self._write_workflow(a1d / "vendor" / "workflows" / "claude-review.yml")
             real_git = root / "a1d_real_git"
             real_git.mkdir()
             self._symlink_or_skip(a1d / ".git", real_git, links, is_dir=True)
@@ -2182,7 +2672,6 @@ class BoundaryTest(unittest.TestCase):
     def test_absolute_path_under_cwd_or_symlinked_tmpdir_checks_links(self) -> None:
         # N-1 (A1c): an absolute path under CWD or a symlinked TMPDIR must check links strictly below that anchor at
         # least as strictly as the matching relative call, while a plain file directly under a symlinked TMPDIR passes.
-        valid_bytes = _workflow_text().encode("utf-8")
         root = Path(tempfile.mkdtemp(prefix="fdev-a1c-"))
         links: list[Path] = []
         try:
@@ -2191,7 +2680,7 @@ class BoundaryTest(unittest.TestCase):
             box_repo = root / "box" / "real_repo"
             (box_repo / ".git").mkdir(parents=True)
             (box_repo / ".github" / "workflows").mkdir(parents=True)
-            (box_repo / ".github" / "workflows" / "claude-review.yml").write_bytes(valid_bytes)
+            self._write_workflow(box_repo / ".github" / "workflows" / "claude-review.yml")
             (box_repo / ".github" / "claude-review-config.json").write_bytes(CONFIG_OK)
 
             work = root / "work"
@@ -2208,9 +2697,9 @@ class BoundaryTest(unittest.TestCase):
             # Simulated macOS /var -> /private/var via symlinked TMPDIR: plain file passes; symlink subdir with .git fails.
             real_tmp = root / "real_var_tmp"
             (real_tmp / "other" / "workflows").mkdir(parents=True)
-            (real_tmp / "w.yml").write_bytes(valid_bytes)
+            self._write_workflow(real_tmp / "w.yml")
             (real_tmp / "other" / "workflows" / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
-            (real_tmp / "other" / "workflows" / "w.yml").write_bytes(valid_bytes)
+            self._write_workflow(real_tmp / "other" / "workflows" / "w.yml")
             self._symlink_or_skip(real_tmp / "bad_sub", real_tmp / "other", links, is_dir=True)
             var_tmp = root / "var_tmp"
             self._symlink_or_skip(var_tmp, real_tmp, links, is_dir=True)
@@ -2222,7 +2711,6 @@ class BoundaryTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows NTFS junctions exist only on Windows")
     def test_windows_anchor_search_stops_at_junctions(self) -> None:
         # N-1 (Win_A1a, Win_A1b): the anchor search must stop at an NTFS junction even when a folder below it holds .git.
-        valid_bytes = _workflow_text().encode("utf-8")
         root = Path(tempfile.mkdtemp(prefix="fdev-wina1-"))
         links: list[Path] = []
         try:
@@ -2233,7 +2721,7 @@ class BoundaryTest(unittest.TestCase):
             outside = root / "outside"
             (outside / "workflows").mkdir(parents=True)
             (outside / "workflows" / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
-            (outside / "workflows" / "claude-review.yml").write_bytes(valid_bytes)
+            self._write_workflow(outside / "workflows" / "claude-review.yml")
 
             # Win_A1a: unpacked tree, .github junction -> outside with workflows\.git file.
             a1a = root / "a1a_unpacked"
@@ -2264,7 +2752,6 @@ class BoundaryTest(unittest.TestCase):
         git_bin = shutil.which("git")
         if git_bin is None:
             self.skipTest("git is not installed")
-        valid_bytes = _workflow_text().encode("utf-8")
         root = Path(tempfile.mkdtemp(prefix="fdev-c1-"))
         links: list[Path] = []
         try:
@@ -2276,11 +2763,11 @@ class BoundaryTest(unittest.TestCase):
 
             # Local submodule sources: S (workflow at root) and S2 (.github content: workflows/ + config).
             sub_wf = root / "S"
-            self._init_local_repo(git_bin, sub_wf, {"claude-review.yml": valid_bytes}, home, hooks_dir)
+            self._init_local_repo(git_bin, sub_wf, {"claude-review.yml": _WORKFLOW_FIXTURE}, home, hooks_dir)
             sub_gh = root / "S2"
             self._init_local_repo(
                 git_bin, sub_gh,
-                {"workflows/claude-review.yml": valid_bytes, "claude-review-config.json": CONFIG_OK},
+                {"workflows/claude-review.yml": _WORKFLOW_FIXTURE, "claude-review-config.json": CONFIG_OK},
                 home, hooks_dir,
             )
 
@@ -2367,7 +2854,6 @@ class BoundaryTest(unittest.TestCase):
         git_bin = shutil.which("git")
         if git_bin is None:
             self.skipTest("git is not installed")
-        valid_bytes = _workflow_text().encode("utf-8")
         root = Path(tempfile.mkdtemp(prefix="fdev-n3-"))
         try:
             home = root / "home"
@@ -2380,7 +2866,7 @@ class BoundaryTest(unittest.TestCase):
             self._init_local_repo(
                 git_bin,
                 repo,
-                {".github/workflows/claude-review.yml": valid_bytes, ".github/claude-review-config.json": CONFIG_OK},
+                {".github/workflows/claude-review.yml": _WORKFLOW_FIXTURE, ".github/claude-review-config.json": CONFIG_OK},
                 home,
                 hooks_dir,
             )
@@ -2412,7 +2898,7 @@ class BoundaryTest(unittest.TestCase):
             hooks.mkdir()
             repo, wt, forged = root / "repo", root / "wt", root / "forged"
             workflow = ".github/workflows/claude-review.yml"
-            self._init_local_repo(git_bin, repo, {workflow: _workflow_text().encode("utf-8")}, home, hooks)
+            self._init_local_repo(git_bin, repo, {workflow: _WORKFLOW_FIXTURE}, home, hooks)
             self._run_git(git_bin, ["worktree", "add", "-q", "--detach", str(wt)], repo, home, hooks)
             # A copy names real worktree metadata, but its back-pointer still names the original.
             shutil.copytree(wt, forged)
@@ -2427,7 +2913,6 @@ class BoundaryTest(unittest.TestCase):
         git_bin = shutil.which("git")
         if git_bin is None:
             self.skipTest("git is not installed")
-        valid_bytes = _workflow_text().encode("utf-8")
         root = Path(tempfile.mkdtemp(prefix="fdev-n3-guard-"))
         links: list[Path] = []
         try:
@@ -2436,7 +2921,7 @@ class BoundaryTest(unittest.TestCase):
                 folder.mkdir()
 
             sub_wf, src_sub, sub_repo = root / "sub_wf", root / "src_sub", parent / "sub_repo"
-            self._init_local_repo(git_bin, sub_wf, {"claude-review.yml": valid_bytes}, home, hooks_dir)
+            self._init_local_repo(git_bin, sub_wf, {"claude-review.yml": _WORKFLOW_FIXTURE}, home, hooks_dir)
             self._init_local_repo(git_bin, src_sub, {"README": b"r\n"}, home, hooks_dir)
             self._run_git(git_bin, ["submodule", "--quiet", "add", str(sub_wf), ".github/workflows"], src_sub, home, hooks_dir)
             self._run_git(git_bin, ["commit", "-qm", "sub"], src_sub, home, hooks_dir)
@@ -2449,7 +2934,7 @@ class BoundaryTest(unittest.TestCase):
 
             outside, link_repo = root / "outside", parent / "link_repo"
             (outside / "workflows").mkdir(parents=True)
-            (outside / "workflows" / "claude-review.yml").write_bytes(valid_bytes)
+            self._write_workflow(outside / "workflows" / "claude-review.yml")
             (outside / "claude-review-config.json").write_bytes(CONFIG_OK)
             self._init_local_repo(git_bin, link_repo, {"README": b"r\n"}, home, hooks_dir)
             if os.name == "nt":
@@ -2473,17 +2958,16 @@ class BoundaryTest(unittest.TestCase):
         git_bin = shutil.which("git")
         if git_bin is None:
             self.skipTest("git is not installed")
-        valid_bytes = _workflow_text().encode("utf-8")
         root = Path(tempfile.mkdtemp(prefix="fdev-c1-r3-sub-"))
         try:
             home, hooks_dir = root / "home", root / "empty_hooks"
             home.mkdir()
             hooks_dir.mkdir()
             sub_wf, sub_gh = root / "sub_wf", root / "sub_gh"
-            self._init_local_repo(git_bin, sub_wf, {"claude-review.yml": valid_bytes}, home, hooks_dir)
+            self._init_local_repo(git_bin, sub_wf, {"claude-review.yml": _WORKFLOW_FIXTURE}, home, hooks_dir)
             self._init_local_repo(
                 git_bin, sub_gh,
-                {"workflows/claude-review.yml": valid_bytes, "claude-review-config.json": CONFIG_OK},
+                {"workflows/claude-review.yml": _WORKFLOW_FIXTURE, "claude-review-config.json": CONFIG_OK},
                 home, hooks_dir,
             )
 
@@ -2528,7 +3012,7 @@ class BoundaryTest(unittest.TestCase):
             for folder in (home, hooks_dir, parent):
                 folder.mkdir()
             sub_wf, src, bare, wt = root / "sub_wf", root / "src", parent / "bare.git", parent / "wt"
-            self._init_local_repo(git_bin, sub_wf, {"claude-review.yml": _workflow_text().encode("utf-8")}, home, hooks_dir)
+            self._init_local_repo(git_bin, sub_wf, {"claude-review.yml": _WORKFLOW_FIXTURE}, home, hooks_dir)
             self._init_local_repo(git_bin, src, {"README": b"r4\n"}, home, hooks_dir)
             self._add_local_submodule(git_bin, sub_wf, ".github/workflows", src, home, hooks_dir)
             self._run_git(git_bin, ["commit", "-qm", "sub"], src, home, hooks_dir)
