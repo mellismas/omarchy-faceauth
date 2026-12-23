@@ -11,8 +11,8 @@
 //! for any caller that is not root. So a copy of the file is useless off
 //! this machine, and on it only root can open it or forge one.
 //! There is no recovery key anywhere on disk, by design: templates that
-//! cannot be unsealed are re-enrolled (enrolment sets an unreadable blob
-//! aside and starts fresh). Without a working TPM the file is `<user>.json`,
+//! cannot be unsealed are re-enrolled (enrolment starts fresh, and its first
+//! save sets the unreadable blob aside). Without a working TPM the file is `<user>.json`,
 //! plaintext, root 0600, and every surface says so (`doctor`, enrolment). A
 //! plaintext file met by a store that can seal is sealed on first load and
 //! the plaintext unlinked from the live tree (a copy that a crash left beside
