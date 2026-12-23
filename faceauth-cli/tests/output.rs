@@ -456,6 +456,20 @@ fn a_value_enroll_cannot_use_is_refused() {
         refused(&["pose", "--rounds", "few"], rounds);
         let threshold = "--threshold takes a number, not \"high\"";
         refused(&["sweep", "--threshold", "high"], threshold);
+        let seconds = "--seconds takes a whole number of seconds, not \"ten\"";
+        let dir = concat!(env!("CARGO_TARGET_TMPDIR"), "/number-errors");
+        for tool in [
+            &["cam", "test"][..],
+            &["engine", "live"],
+            &["enroll", "--user", "mike", "--store", dir],
+            &["verify", "--user", "mike", "--store", dir],
+            &["liveness", "capture", "--save", dir],
+        ] {
+            let run = faceauth(&[tool, &["--seconds", "ten"]].concat());
+            run.is(1, "", &format!("Error: {}\n", seconds));
+        }
+        let exposure = "Error: --exposure takes a whole number of lines, not \"long\"\n";
+        faceauth(&["cam", "test", "--exposure", "long"]).is(1, "", exposure);
     }
     for (list, pose) in [("upp", "upp"), ("up,Down", "Down"), ("", "")] {
         let error = format!(
