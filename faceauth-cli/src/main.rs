@@ -216,6 +216,13 @@ fn main() -> Result<()> {
                 &["--socket", "--user", "--passwordless"],
                 &["--dismiss", "--ack", "--rearm"],
             )?;
+            let answers: Vec<&str> = ["--ack", "--dismiss", "--rearm", "--passwordless"]
+                .into_iter()
+                .filter(|a| rest.contains(a))
+                .collect();
+            if answers.len() > 1 {
+                bail!("give one answer, not {}", answers.join(" and "));
+            }
             let socket =
                 PathBuf::from(opt(rest, "--socket")?.unwrap_or(faceauth_daemon::config::SOCKET));
             let user = user_arg(rest)?;

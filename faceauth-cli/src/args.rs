@@ -66,7 +66,7 @@ pub(super) fn only_args(rest: &[&str], options: &[&str], switches: &[&str]) -> R
                 bail!("{} is given twice", a);
             }
         } else if a.starts_with('-') && !switches.contains(a) {
-            bail!("unknown flag {}", a);
+            bail!("unknown flag {}", a.escape_debug());
         } else if !switches.contains(a) {
             bail!("unexpected argument {:?}", a);
         }

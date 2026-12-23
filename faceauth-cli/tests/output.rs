@@ -378,6 +378,7 @@ fn an_argument_a_command_does_not_take_is_refused_and_changes_nothing() {
             ("bob", "unexpected argument \"bob\""),
             ("--user=bob", "unknown flag --user=bob"),
             ("-u", "unknown flag -u"),
+            ("-\x1b[2J", "unknown flag -\\u{1b}[2J"),
         ] {
             let args = [command, own, &[extra]].concat();
             let run = faceauth(&args);
@@ -389,8 +390,8 @@ fn an_argument_a_command_does_not_take_is_refused_and_changes_nothing() {
     assert!(!models.exists());
 }
 
-/// An option given twice, or one that belongs to another form of `enroll`,
-/// is refused too: only one of the two names would be used, or neither.
+/// An option given twice, one that belongs to another form of `enroll`, or a
+/// second answer to the approval window is refused too: it would be dropped.
 #[test]
 fn an_option_that_would_not_be_used_is_refused() {
     let dir = Scratch::new();
@@ -412,6 +413,14 @@ fn an_option_that_would_not_be_used_is_refused() {
         ),
         (&["enroll", "--terminal", "--count", "3"], form("--count")),
         (&["enroll", "--terminal", "--look"], form("--look")),
+        (
+            &["consent-answer", "--dismiss", "--passwordless", "15"],
+            "give one answer, not --dismiss and --passwordless".to_string(),
+        ),
+        (
+            &["consent-answer", "--rearm", "--ack"],
+            "give one answer, not --ack and --rearm".to_string(),
+        ),
     ] {
         faceauth(&[args, &own].concat()).is(1, "", &format!("Error: {}\n", error));
     }
