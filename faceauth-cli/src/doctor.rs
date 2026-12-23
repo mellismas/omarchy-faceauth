@@ -1,7 +1,7 @@
 //! `faceauth doctor`: one row per check, as text or as JSON. The check
 //! identifiers are public API, so a row may be added but never renamed.
 
-use super::args::{only_flags, user_arg};
+use super::args::{only_args, user_arg};
 use super::doctor_host::{
     ir_node_verdict, ir_sensor_from_sysfs, is_permission_denied, pam_stack_verdict,
     udev_current_tags, user_can_write,
@@ -192,7 +192,7 @@ fn daemon_checks(
 /// Stable check identifiers are public API; add, never rename.
 pub(super) fn doctor(rest: &[&str]) -> Result<()> {
     let json = rest.contains(&"--json");
-    only_flags(rest, &["--json", "--user"])?;
+    only_args(rest, &["--user"], &["--json"])?;
     let user = user_arg(rest)?;
     let mut checks: Vec<Check> = Vec::new();
     let mut push = |id: &'static str, status: &'static str, detail: String| {
