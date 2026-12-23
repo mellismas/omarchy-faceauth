@@ -136,10 +136,9 @@ pub fn classify_creds_failure(code: Option<i32>, stderr: &str) -> UnsealFailure 
         _ => {}
     }
     let s = stderr.to_ascii_lowercase();
-    const PASSING: [&str; 17] = [
+    const PASSING: [&str; 16] = [
         "timed out",
         "timer expired",
-        "broken pipe",
         "connect",
         "temporarily unavailable",
         "no such file",
@@ -266,6 +265,14 @@ mod tests {
         assert_eq!(
             classify_creds_failure(
                 Some(1),
+                "Failed to read encrypted credential data: Broken pipe"
+            ),
+            UnsealFailure::Definitive,
+            "the file was cut short"
+        );
+        assert_eq!(
+            classify_creds_failure(
+                Some(1),
                 "Embedded credential name 'faceauth-bob' does not match filename"
             ),
             UnsealFailure::Definitive
@@ -293,7 +300,6 @@ mod tests {
         );
         for passing in [
             "Failed to unseal secret using TPM2: Timer expired",
-            "Failed to unseal secret using TPM2: Broken pipe",
             "Failed to unseal secret using TPM2: No locks available",
             "The TPM is in dictionary lockout mode, cannot operate.",
             "TPM is in dictionary attack lock-out mode.",
@@ -527,9 +533,9 @@ mod tests {
 
         store.creds_bin = fake_creds(
             &dir,
-            "creds-bad.sh",
+            "creds-cut-short.sh",
             1,
-            "Failed to decrypt credential: Bad message",
+            "Failed to read encrypted credential data: Broken pipe",
         );
         let e = store.load("alice").unwrap_err().to_string();
         assert!(e.ends_with("; re-enrol"), "{}", e);
