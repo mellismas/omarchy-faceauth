@@ -19,4 +19,4 @@ Recent cleanup changed code that only a camera exercises, and no automated test 
 - `faceauth-camera`: the name prefix `probe()` passes to `sys::dev_nodes`. The V4L2 calls themselves (`buffer_descriptor` in `v4l2.rs`) are covered by `tests/streaming.rs`, which needs a virtual or real camera and is ignored by default.
 - `faceauth-daemon`: the two callers in `enrol/walk.rs` and the two in `presence/observe.rs` that build the "enrolled" and "could not check it" results.
 
-Before a build with these changes becomes the one a live login relies on, check it against the real camera, in a dark room and a bright one: `faceauth doctor` lists the camera, a capture returns frames, and an enrolled face still unlocks, with password login still working if it doesn't. The owner picks the time.
+Before a build with these changes becomes the one a live login relies on, check it against the real camera, in a dark room and a bright one: `faceauth cam probe` lists the video nodes, `faceauth doctor` finds the camera, a capture returns frames, and an enrolled face still unlocks, with password login still working if it doesn't. The owner picks the time.

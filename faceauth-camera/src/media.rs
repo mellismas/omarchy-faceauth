@@ -178,7 +178,9 @@ mod tests {
     fn enumerate_lists_the_media_nodes_in_name_order() {
         let mut want = Vec::new();
         for entry in std::fs::read_dir("/dev").unwrap() {
-            let name = entry.unwrap().file_name().into_string().unwrap();
+            let Ok(name) = entry.unwrap().file_name().into_string() else {
+                continue;
+            };
             if name.get(..5) == Some("media") {
                 want.push(format!("/dev/{name}"));
             }

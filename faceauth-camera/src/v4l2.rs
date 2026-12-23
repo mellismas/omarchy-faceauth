@@ -706,6 +706,7 @@ mod tests {
     fn buffer_descriptor_sets_only_the_fields_the_driver_reads() {
         for (buf_type, memory, multiplanar, index) in [
             (1, V4L2_MEMORY_MMAP, false, 3),
+            (1, V4L2_MEMORY_USERPTR, false, 3),
             (9, V4L2_MEMORY_MMAP, true, 3),
             (9, V4L2_MEMORY_USERPTR, true, 0),
         ] {
