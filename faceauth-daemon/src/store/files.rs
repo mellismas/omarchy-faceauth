@@ -233,27 +233,33 @@ impl Store {
         let text =
             std::fs::read_to_string(&plain).with_context(|| format!("read {}", plain.display()))?;
         let t = self.parse(&text, &plain, user)?;
-        if t.is_some() && self.sealing() != Sealing::Tpm {
-            self.ask_in_background();
-        } else if let Some(t) = &t {
-            // Found in the clear on a machine that can seal: seal it now.
-            match self.save(t) {
-                Ok(p) => log::info!(
-                    "{}: sealed to the TPM as {}, plaintext removed",
-                    plain.display(),
-                    p.display()
-                ),
-                Err(e) => {
-                    log::warn!("{}: could not seal: {:#}", plain.display(), e);
-                    // Not again on the next load: wait for the TPM to work.
-                    if let (Ok(mut s), Ok(mut asked)) = (self.sealing.lock(), self.asked.lock()) {
-                        *s = Sealing::Plain(format!("{:#}", e));
-                        *asked = Some(Instant::now());
-                    }
+        if let Some(t) = &t {
+            self.seal_plaintext(t, &plain);
+        }
+        Ok(t)
+    }
+
+    /// `t` was found in the clear in `plain`: seal it if this machine can,
+    /// otherwise ask the TPM again for the next load.
+    fn seal_plaintext(&self, t: &UserTemplates, plain: &Path) {
+        if self.sealing() != Sealing::Tpm {
+            return self.ask_in_background();
+        }
+        match self.save(t) {
+            Ok(p) => log::info!(
+                "{}: sealed to the TPM as {}, plaintext removed",
+                plain.display(),
+                p.display()
+            ),
+            Err(e) => {
+                log::warn!("{}: could not seal: {:#}", plain.display(), e);
+                // Not again on the next load: wait for the TPM to work.
+                if let (Ok(mut s), Ok(mut asked)) = (self.sealing.lock(), self.asked.lock()) {
+                    *s = Sealing::Plain(format!("{:#}", e));
+                    *asked = Some(Instant::now());
                 }
             }
         }
-        Ok(t)
     }
 
     /// Write atomically (temp file, fsync, rename, directory fsync) with
@@ -298,20 +304,11 @@ impl Store {
         let (target, bytes, remove) = match &sealing {
             Sealing::Tpm => (
                 sealed_path,
-                seal(&self.creds_bin, &cred_name(&t.user), json.as_bytes())?,
+                self.seal_checked(&t.user, json.as_bytes(), &plain_path)?,
                 Some(plain_path),
             ),
-            Sealing::Plain(_) => (plain_path, json.clone().into_bytes(), None),
+            Sealing::Plain(_) => (plain_path, json.into_bytes(), None),
         };
-        if let Some(plain) = remove.as_ref().filter(|p| p.exists()) {
-            // The plaintext is the only copy known to open until the sealed
-            // one has been opened too.
-            let back = unseal(&self.creds_bin, &cred_name(&t.user), &bytes)
-                .with_context(|| format!("open the sealed copy of {}", plain.display()))?;
-            if back != json.as_bytes() {
-                bail!("the sealed copy of {} differs from it", plain.display());
-            }
-        }
         // A unique staging name per write: two saves for one user cannot
         // rename each other's partial file into place, and a failed write
         // leaves nothing behind.
@@ -420,6 +417,21 @@ impl Store {
             return Ok(None);
         }
         self.set_aside_unreadable(user)
+    }
+
+    /// Seal `json`. While `plain` exists it is the only copy known to open, so
+    /// the sealed one is opened and compared before it may replace it.
+    fn seal_checked(&self, user: &str, json: &[u8], plain: &Path) -> Result<Vec<u8>> {
+        let name = cred_name(user);
+        let blob = seal(&self.creds_bin, &name, json)?;
+        if plain.exists() {
+            let back = unseal(&self.creds_bin, &name, &blob)
+                .with_context(|| format!("open the sealed copy of {}", plain.display()))?;
+            if back != json {
+                bail!("the sealed copy of {} differs from it", plain.display());
+            }
+        }
+        Ok(blob)
     }
 
     /// Ask the TPM again without holding up the caller, who may be logging in:
