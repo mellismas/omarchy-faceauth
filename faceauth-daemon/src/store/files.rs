@@ -7,7 +7,7 @@ use super::seal::{cred_name, is_definitive, seal, unseal, Sealing, SYSTEMD_CREDS
 use super::templates::{UserTemplates, FORMAT_VERSION, MAX_TEMPLATES};
 #[cfg(test)]
 use super::test_support::{temp, tmpl, CAM};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,16 @@ fn fingerprint(p: &Path) -> Result<Fingerprint> {
         len: m.len(),
         mtime: m.modified().ok(),
     })
+}
+
+/// The sealed set that replaced `plain` opens, so a copy in the clear, left
+/// by a crash before `save` could remove it, has no use any more.
+fn remove_leftover(plain: &Path) {
+    match std::fs::remove_file(plain) {
+        Ok(()) => log::warn!("{}: removed, the sealed set replaced it", plain.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log::warn!("{}: could not remove it: {}", plain.display(), e),
+    }
 }
 
 pub struct Store {
@@ -212,6 +222,7 @@ impl Store {
                 if let Ok(mut c) = self.cache.lock() {
                     c.insert(user.to_string(), (fp, t.clone()));
                 }
+                remove_leftover(&plain);
             }
             return Ok(t);
         }
@@ -229,7 +240,7 @@ impl Store {
                     plain.display(),
                     p.display()
                 ),
-                Err(e) => log::warn!("{}: could not seal: {}", plain.display(), e),
+                Err(e) => log::warn!("{}: could not seal: {:#}", plain.display(), e),
             }
         }
         Ok(t)
@@ -283,7 +294,7 @@ impl Store {
         let (target, bytes, remove) = match &sealing {
             Sealing::Tpm => (
                 sealed_path,
-                seal(&self.creds_bin, &cred_name(&t.user), json.as_bytes())?,
+                self.seal_checked(&t.user, json.as_bytes())?,
                 Some(plain_path),
             ),
             Sealing::Plain(_) => (plain_path, json.into_bytes(), None),
@@ -398,6 +409,27 @@ impl Store {
         self.set_aside_unreadable(user)
     }
 
+    /// Seal `json`, then open the result and compare. It replaces the only good
+    /// copy of the set, sealed or in the clear, so it must be one that opens.
+    fn seal_checked(&self, user: &str, json: &[u8]) -> Result<Vec<u8>> {
+        let name = cred_name(user);
+        let blob = seal(&self.creds_bin, &name, json)?;
+        let back = unseal(&self.creds_bin, &name, &blob).map_err(|e| {
+            anyhow!(
+                "the newly sealed templates of {} do not open: {:#}",
+                user,
+                e
+            )
+        })?;
+        if back != json {
+            bail!(
+                "the newly sealed templates of {} open as something else",
+                user
+            );
+        }
+        Ok(blob)
+    }
+
     /// May a fresh set be written for this user? Not when sealed templates
     /// exist and this store cannot seal: writing plaintext beside them, or
     /// after setting them aside, would be the downgrade sticky sealing
@@ -433,8 +465,14 @@ impl Store {
             Ok(t) => Ok(t),
             Err(e) => match self.set_aside_if_unreadable(user, &e)? {
                 Some(aside) => {
-                    log::warn!("enrolment for {}: existing templates unreadable ({}); set aside as {} and starting fresh", user, e, aside.display());
-                    Ok(None)
+                    log::warn!(
+                        "enrolment for {}: existing templates unreadable ({}); set aside as {}",
+                        user,
+                        e,
+                        aside.display()
+                    );
+                    // A crash may have left the set in the clear beside it.
+                    self.load(user)
                 }
                 None => Err(e),
             },

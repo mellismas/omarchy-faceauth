@@ -340,11 +340,98 @@ mod tests {
         script(dir, name, &format!("echo '{}' >&2\nexit {}", stderr, code))
     }
 
+    /// Written by a process of its own. A file this process has open for
+    /// writing can be inherited by a child another test starts just then, and
+    /// a script open for writing does not run ("Text file busy").
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let p = dir.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{}\n", body)).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wrote = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s\n' "$2" >"$1" && chmod 755 "$1""#,
+                "sh",
+            ])
+            .args([p.as_os_str(), body.as_ref()])
+            .status();
+        assert!(wrote.unwrap().success());
         p
+    }
+
+    /// A store that seals, with alice's set still in the clear.
+    fn alice_in_the_clear(name: &str) -> (PathBuf, Store, PathBuf) {
+        let dir = temp(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut set = UserTemplates::new("alice", 1000, "glintr100");
+        set.templates.push(tmpl(vec![1.0, 0.0], 1, CAM));
+        let plain = Store::open_with(&dir, Sealing::Plain("test".into()))
+            .unwrap()
+            .save(&set)
+            .unwrap();
+        (
+            dir.clone(),
+            Store::open_with(&dir, Sealing::Tpm).unwrap(),
+            plain,
+        )
+    }
+
+    /// The plaintext set goes only after the sealed one has been opened and
+    /// compared with it. Until then every load still answers, and tries again.
+    /// A sealed set is only replaced by one that opens, too.
+    #[test]
+    fn a_plaintext_set_stays_until_its_sealed_copy_opens() {
+        let (dir, mut store, plain) = alice_in_the_clear("reseal-bad");
+        for (open, sealed) in [
+            ("echo 'No locks available' >&2; exit 1", false),
+            ("echo something else", false),
+            ("cat \"$0.blob\"", true),
+        ] {
+            let body = format!(
+                "[ \"$1\" = encrypt ] && exec tee \"$0.blob\"\ncat >/dev/null\n{}",
+                open
+            );
+            store.creds_bin = script(&dir, "creds.sh", &body);
+            assert_eq!(store.load("alice").unwrap().unwrap().templates.len(), 1);
+            assert_eq!(store.is_sealed("alice"), sealed, "{}", open);
+            assert_ne!(plain.exists(), sealed, "the only good copy: {}", open);
+        }
+        let set = store.load("alice").unwrap().unwrap();
+        let sealed = store.sealed_path_for("alice").unwrap();
+        let good = std::fs::read(&sealed).unwrap();
+        let garbled = "[ \"$1\" = encrypt ] && exec tr a-z b-za\ncat >/dev/null\nexit 1";
+        store.creds_bin = script(&dir, "creds-garbled.sh", garbled);
+        assert!(store.save(&set).is_err());
+        assert_eq!(std::fs::read(&sealed).unwrap(), good, "the good set went");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A crash between putting the sealed set in place and removing the one in
+    /// the clear leaves both. The next daemon finishes the job, but only once
+    /// the sealed set has opened.
+    #[test]
+    fn a_copy_left_in_the_clear_beside_a_sealed_set_is_removed() {
+        let (dir, mut store, plain) = alice_in_the_clear("leftover");
+        std::fs::copy(&plain, store.sealed_path_for("alice").unwrap()).unwrap();
+        store.creds_bin = fake_creds(&dir, "creds-refuses.sh", 1, "No locks available");
+        assert!(store.load("alice").is_err());
+        assert!(plain.exists(), "the sealed set did not open");
+        store.creds_bin = script(&dir, "creds-echo.sh", "cat");
+        assert!(store.load("alice").unwrap().is_some());
+        assert!(!plain.exists(), "a copy in the clear stays for good");
+
+        // Beside a sealed set that never opens, the one in the clear is good.
+        let sealed = store.sealed_path_for("alice").unwrap();
+        std::fs::rename(&sealed, &plain).unwrap();
+        std::fs::write(&sealed, "damaged").unwrap();
+        let mut store = Store::open_with_probe(&dir, Sealing::Tpm, || Sealing::Tpm).unwrap();
+        let picky = "s=$(cat)\n[ \"$s\" = damaged ] && exit 1\nprintf %s \"$s\"";
+        store.creds_bin = script(&dir, "creds-picky.sh", picky);
+        let opened = store.open_for_enrolment("alice").unwrap();
+        assert_eq!(
+            opened.map(|t| t.templates.len()),
+            Some(1),
+            "starts from nothing"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A store that seals, holding a sealed blob for alice, and what it hears
@@ -439,7 +526,7 @@ mod tests {
         store.creds_bin = script(
             &dir,
             "creds-again.sh",
-            "cd \"${0%/*}\" || exit 1\n[ -e tried ] && exec cat set\n: > tried\necho 'No locks available' >&2\nexit 1",
+            "cat >/dev/null\ncd \"${0%/*}\" || exit 1\n[ -e tried ] && exec cat set\n: > tried\necho 'No locks available' >&2\nexit 1",
         );
         let opened = store.open_for_enrolment("alice").unwrap();
         assert_eq!(opened.expect("the set opens").user, "alice");
