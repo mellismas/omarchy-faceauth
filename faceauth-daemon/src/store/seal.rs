@@ -411,6 +411,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir2);
     }
 
+    /// The tool's words alone are not enough: when the TPM fails on a test
+    /// value too, the fault is the TPM's and the sealed set stays.
+    #[test]
+    fn enrolment_keeps_a_sealed_set_while_the_tpm_fails_on_a_test_value_too() {
+        let dir = temp("openenrol-lockout");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::open_with_probe(&dir, Sealing::Tpm, || {
+            Sealing::Plain("TPM probe failed".into())
+        })
+        .unwrap();
+        let sealed = store.sealed_path_for("alice").unwrap();
+        std::fs::write(&sealed, b"a good sealed blob").unwrap();
+        let said = "Failed to unseal secret using TPM2: No locks available";
+        store.creds_bin = fake_creds(&dir, "creds-lockout.sh", 1, said);
+        let opened = store.open_for_enrolment("alice");
+        assert!(sealed.exists(), "a locked-out TPM keeps the blob");
+        let e = format!("{:#}", opened.unwrap_err());
+        assert!(e.contains("templates for alice are kept"), "{}", e);
+        assert!(e.contains(said), "{}", e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Runs the real thing when it can (root, TPM). Otherwise it is skipped,
     /// loudly, unless FACEAUTH_REQUIRE_TPM=1 (the release check), which makes
     /// a skip a failure.
