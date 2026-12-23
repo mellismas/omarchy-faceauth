@@ -417,6 +417,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir2);
     }
 
+    /// A daemon that started while the TPM was failing is not stuck with that
+    /// answer: enrolment asks again, so a sealed set can be added to and a new
+    /// one is sealed, without a restart.
+    #[test]
+    fn enrolment_seals_again_once_the_tpm_works() {
+        let dir = temp("openenrol-recovered");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::open_with_probe(
+            &dir,
+            Sealing::Plain("TPM probe failed: No locks available".into()),
+            || Sealing::Tpm,
+        )
+        .unwrap();
+        store.creds_bin = script(&dir, "creds-echo.sh", "cat");
+        let mut set = UserTemplates::new("alice", 1000, "glintr100");
+        set.templates.push(tmpl(vec![1.0, 0.0], 1, CAM));
+        let sealed = store.sealed_path_for("alice").unwrap();
+        std::fs::write(&sealed, serde_json::to_vec(&set).unwrap()).unwrap();
+        let opened = store.open_for_enrolment("alice").unwrap();
+        assert_eq!(opened.map(|t| t.templates.len()), Some(1));
+
+        let mut store = Store::open_with_probe(
+            &dir,
+            Sealing::Plain("TPM probe failed: No locks available".into()),
+            || Sealing::Tpm,
+        )
+        .unwrap();
+        store.creds_bin = script(&dir, "creds-echo.sh", "cat");
+        assert!(store.open_for_enrolment("bob").unwrap().is_none());
+        set.user = "bob".into();
+        let saved = store.save(&set).unwrap();
+        assert_eq!(saved, store.sealed_path_for("bob").unwrap());
+        assert!(!store.path_for("bob").unwrap().exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The tool's words alone are not enough: when the TPM fails on a test
     /// value too, the fault is the TPM's and the sealed set stays.
     #[test]
