@@ -42,6 +42,45 @@ pub struct ConsentSession {
     pub user_seen_at: std::cell::Cell<Instant>,
 }
 
+/// The request on screen, as `after_scan` acts on it.
+struct LiveRequest<'a, 'd> {
+    auth: &'a mut Authenticator,
+    dialog: &'a std::cell::RefCell<&'d mut Dialog>,
+    caller: &'a crate::consent::CallerInfo,
+    user: &'a str,
+    lost_after: Option<Duration>,
+    seen: &'a std::cell::Cell<Instant>,
+}
+
+impl Request for LiveRequest<'_, '_> {
+    fn charge(&mut self) -> bool {
+        self.auth.charge(self.user).is_some()
+    }
+
+    fn show(&mut self, message: &str) {
+        let _ = self
+            .dialog
+            .borrow_mut()
+            .show("scanning", message, self.caller);
+    }
+
+    fn show_waiting(&mut self, message: &str) {
+        let _ = self.dialog.borrow_mut().show_waiting(message, self.caller);
+    }
+
+    fn wait(&mut self, need_away: bool) -> Option<Round> {
+        let beat = || self.dialog.borrow_mut().heartbeat(self.caller);
+        self.auth.wait_for_attention(
+            self.user,
+            &CONSENT,
+            self.lost_after,
+            need_away,
+            self.seen,
+            &beat,
+        )
+    }
+}
+
 pub enum Round {
     Done(Outcome),
     /// No face for the away time: lock, park, come back.
@@ -304,134 +343,26 @@ impl Authenticator {
                     },
                 ),
             };
-            match (&g, &o) {
-                // Nobody is waiting for the verdict: no verdict, and the
-                // window comes down when the session drops.
-                (Some(Gesture::Gone), _) => {
-                    return Round::Done(consent_denied(
-                        Refusal::Gone,
-                        started.elapsed().as_millis() as u64,
-                    ))
-                }
-                (Some(Gesture::NoWindow), _) => {
-                    return Round::Done(consent_denied(
-                        Refusal::NoWindow,
-                        started.elapsed().as_millis() as u64,
-                    ))
-                }
-                (Some(Gesture::FaceLost), _) => return Round::FaceLost,
-                (Some(Gesture::SessionLocked), _) => return Round::SessionLocked,
-                // The followed face left its place and a single face is back
-                // in view: whether it is the user is the scan's to say, not
-                // the tracker's, so the round scans again before any nod
-                // counts (E2).
-                (Some(Gesture::Moved), _) => {
-                    log::info!(
-                        "consent: the matched face moved; scanning again before the nods resume"
-                    );
-                    let _ = dialog_cell.borrow_mut().show(
-                        "scanning",
-                        "Look at the camera again, or type your password.",
-                        caller_ref,
-                    );
-                    continue;
-                }
-                (None, Outcome::NoFace { .. }) if lost_after.is_some() => return Round::FaceLost,
-                // The confirm could not read the strobe (a bright room, the
-                // user leaned away): not a refusal. Ask for the face and go
-                // round again.
-                (Some(Gesture::ConfirmUnclear), _) => {
-                    log::info!(
-                        "consent: the confirm saw no strobe signal; asking for the face again"
-                    );
-                    let _ = dialog_cell.borrow_mut().show(
-                        "scanning",
-                        "Could not confirm. Face the camera and nod again, or type your password.",
-                        caller_ref,
-                    );
-                    let beat = || dialog_cell.borrow_mut().heartbeat(caller_ref);
-                    if let Some(r) =
-                        self.wait_for_attention(&user, state, lost_after, false, seen, &beat)
-                    {
-                        return r;
-                    }
-                    continue;
-                }
-                // The confirm refused: the thing that nodded is not a live
-                // enrolled face. A failure, charged like a refused scan.
-                (Some(Gesture::ConfirmFailed(why)), _) => {
-                    log::warn!("consent: the confirm after the nods refused ({})", why);
-                    let _ = self.charge(&user);
-                    outcome = refused(
-                        &s.caller,
-                        Refusal::Confirm(why.clone()),
-                        started.elapsed().as_millis() as u64,
-                    );
-                    gesture = g;
-                    break;
-                }
-                // The nod window passed with nobody answering: no verdict,
-                // and the nods stay unarmed. The camera drops to the
-                // presence rhythm, and the request is re-armed when the
-                // enrolled face has been away from the card and is back
-                // and attentive, or by the card's own "Ready to nod" (Q8):
-                // a face that merely stays in view does not re-arm it.
-                (Some(Gesture::Timeout), _) => {
-                    log::info!("consent: no answer in the nod window; the nods are disarmed until the user is back at the card");
-                    let _ = dialog_cell.borrow_mut().show_waiting(
-                        "No nod seen. Press Ready to nod and look at the camera, or type your password.",
-                        caller_ref,
-                    );
-                    let beat = || dialog_cell.borrow_mut().heartbeat(caller_ref);
-                    if let Some(r) =
-                        self.wait_for_attention(&user, state, lost_after, true, seen, &beat)
-                    {
-                        return r;
-                    }
-                    continue;
-                }
-                (None, Outcome::NoMatch { .. }) | (None, Outcome::NoFace { .. }) => {
-                    if matches!(o, Outcome::NoMatch { .. }) && self.charge(&user).is_some() {
-                        continue; // the loop top shows the hold
-                    }
-                    let _ = dialog_cell.borrow_mut().show(
-                        "scanning",
-                        "Face not recognised. Look at the camera, or type your password.",
-                        caller_ref,
-                    );
-                    let beat = || dialog_cell.borrow_mut().heartbeat(caller_ref);
-                    if let Some(r) =
-                        self.wait_for_attention(&user, state, lost_after, false, seen, &beat)
-                    {
-                        return r;
-                    }
-                    continue;
-                }
-                // A liveness refusal is a verdict for a plain attempt, but the
-                // window is waiting for the user: it keeps waiting (nothing is
-                // approved by it), and the log keeps the refusal.
-                (None, Outcome::Denied { reason, .. }) => {
-                    log::info!(
-                        "consent: scan refused ({}); the window keeps waiting",
-                        reason
-                    );
-                    if self.charge(&user).is_some() {
-                        continue; // the loop top shows the hold
-                    }
-                    let _ = dialog_cell.borrow_mut().show(
-                        "scanning",
-                        "Not accepted. Look straight at the camera, or type your password.",
-                        caller_ref,
-                    );
-                    let beat = || dialog_cell.borrow_mut().heartbeat(caller_ref);
-                    if let Some(r) =
-                        self.wait_for_attention(&user, state, lost_after, false, seen, &beat)
-                    {
-                        return r;
-                    }
-                    continue;
-                }
-                _ => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let mut request = LiveRequest {
+                auth: self,
+                dialog: &dialog_cell,
+                caller: caller_ref,
+                user: &user,
+                lost_after,
+                seen,
+            };
+            match after_scan(
+                g,
+                o,
+                lost_after.is_some(),
+                caller_ref,
+                elapsed_ms,
+                &mut request,
+            ) {
+                Next::Again => continue,
+                Next::End(r) => return r,
+                Next::Finish(g, o) => {
                     gesture = g;
                     outcome = o;
                     break;
@@ -531,34 +462,17 @@ impl Authenticator {
             Some(Gesture::Password(pw)) => crate::pamcheck::check("system-auth", user, pw),
             _ => false,
         };
-        let outcome = match (&gesture, outcome) {
-            // Anything that is not an approval ends as a consent refusal, so
-            // the module ignores it and the terminal password is the floor.
-            (Some(Gesture::Timeout), o @ Outcome::Match { .. }) => {
-                consent_denied(Refusal::NoAnswer, elapsed_of(&o))
-            }
-            // A shake or a dismissal is the answer no: the window had the
-            // password box, so closing it without either is a refusal that
-            // ends the request, not a hand-off to another prompt.
-            (Some(Gesture::Dismissed), o) => refused(caller, Refusal::Dismissed, elapsed_of(&o)),
-            (Some(Gesture::Shaken), o) => refused(caller, Refusal::Shaken, elapsed_of(&o)),
-            (Some(Gesture::Password(_)), o) if !password_ok => {
-                // A face was seen and the password behind it was wrong: it
-                // counts against the same budget as a failed scan.
+        let elapsed_ms = s.started.elapsed().as_millis() as u64;
+        let outcome = verdict(
+            &gesture,
+            password_ok,
+            outcome,
+            caller,
+            elapsed_ms,
+            &mut || {
                 let _ = self.charge(user);
-                consent_denied(Refusal::WrongPassword, elapsed_of(&o))
-            }
-            (_, o) => o,
-        };
-        let outcome = if password_ok {
-            Outcome::Match {
-                score: Some(1.0),
-                frames: 0,
-                elapsed_ms: s.started.elapsed().as_millis() as u64,
-            }
-        } else {
-            outcome
-        };
+            },
+        );
         self.last_consent.insert(user.to_string(), Instant::now());
         if !matches!(outcome, Outcome::Match { .. }) {
             // Whatever the card asked for rides on an approval only.
@@ -731,6 +645,173 @@ impl Authenticator {
     }
 }
 
+/// What the loop does next.
+enum Next {
+    /// Back to the loop top, which shows a hold if one started.
+    Again,
+    End(Round),
+    /// To the verdict, with the gesture and the face outcome behind it.
+    Finish(Option<Gesture>, Outcome),
+}
+
+/// The parts of the request a scan's result acts on.
+trait Request {
+    /// Charge one failed face check. True when that started a hold.
+    fn charge(&mut self) -> bool;
+    /// Show the card, still asking.
+    fn show(&mut self, message: &str);
+    /// Show the card with its "Ready to nod" button.
+    fn show_waiting(&mut self, message: &str);
+    /// Wait for the user's attention; a round when the request ends there.
+    fn wait(&mut self, need_away: bool) -> Option<Round>;
+}
+
+/// The round, when the scan ended it. `can_leave` says an away clock is
+/// running, so a scan that found nobody means the user left.
+fn ended(g: &Option<Gesture>, o: &Outcome, can_leave: bool, elapsed_ms: u64) -> Option<Round> {
+    match (g, o) {
+        // Nobody is waiting for the verdict: no verdict, and the
+        // window comes down when the session drops.
+        (Some(Gesture::Gone), _) => Some(Round::Done(consent_denied(Refusal::Gone, elapsed_ms))),
+        (Some(Gesture::NoWindow), _) => {
+            Some(Round::Done(consent_denied(Refusal::NoWindow, elapsed_ms)))
+        }
+        (Some(Gesture::FaceLost), _) => Some(Round::FaceLost),
+        (None, Outcome::NoFace { .. }) if can_leave => Some(Round::FaceLost),
+        (Some(Gesture::SessionLocked), _) => Some(Round::SessionLocked),
+        _ => None,
+    }
+}
+
+/// What one scan means for the request: end it, ask again, or go to the
+/// verdict, and which failures count toward the cooldown. A test can run
+/// it without a camera or a window.
+fn after_scan(
+    g: Option<Gesture>,
+    o: Outcome,
+    can_leave: bool,
+    caller: &crate::consent::CallerInfo,
+    elapsed_ms: u64,
+    request: &mut dyn Request,
+) -> Next {
+    if let Some(round) = ended(&g, &o, can_leave, elapsed_ms) {
+        return Next::End(round);
+    }
+    match (&g, &o) {
+        // The followed face left its place and a single face is back
+        // in view: whether it is the user is the scan's to say, not
+        // the tracker's, so the round scans again before any nod
+        // counts (E2).
+        (Some(Gesture::Moved), _) => {
+            log::info!("consent: the matched face moved; scanning again before the nods resume");
+            request.show("Look at the camera again, or type your password.");
+            Next::Again
+        }
+        // The confirm could not read the strobe (a bright room, the
+        // user leaned away): not a refusal. Ask for the face and go
+        // round again.
+        (Some(Gesture::ConfirmUnclear), _) => {
+            log::info!("consent: the confirm saw no strobe signal; asking for the face again");
+            request
+                .show("Could not confirm. Face the camera and nod again, or type your password.");
+            if let Some(r) = request.wait(false) {
+                return Next::End(r);
+            }
+            Next::Again
+        }
+        // The confirm refused: the thing that nodded is not a live
+        // enrolled face. A failure, charged like a refused scan.
+        (Some(Gesture::ConfirmFailed(why)), _) => {
+            log::warn!("consent: the confirm after the nods refused ({})", why);
+            let _ = request.charge();
+            let outcome = refused(caller, Refusal::Confirm(why.clone()), elapsed_ms);
+            Next::Finish(g, outcome)
+        }
+        // The nod window passed with nobody answering: no verdict,
+        // and the nods stay unarmed. The camera drops to the
+        // presence rhythm, and the request is re-armed when the
+        // enrolled face has been away from the card and is back
+        // and attentive, or by the card's own "Ready to nod" (Q8):
+        // a face that merely stays in view does not re-arm it.
+        (Some(Gesture::Timeout), _) => {
+            log::info!("consent: no answer in the nod window; the nods are disarmed until the user is back at the card");
+            request.show_waiting(
+                "No nod seen. Press Ready to nod and look at the camera, or type your password.",
+            );
+            if let Some(r) = request.wait(true) {
+                return Next::End(r);
+            }
+            Next::Again
+        }
+        (None, Outcome::NoMatch { .. }) | (None, Outcome::NoFace { .. }) => {
+            if matches!(o, Outcome::NoMatch { .. }) && request.charge() {
+                return Next::Again; // the loop top shows the hold
+            }
+            request.show("Face not recognised. Look at the camera, or type your password.");
+            if let Some(r) = request.wait(false) {
+                return Next::End(r);
+            }
+            Next::Again
+        }
+        // A liveness refusal is a verdict for a plain attempt, but the
+        // window is waiting for the user: it keeps waiting (nothing is
+        // approved by it), and the log keeps the refusal.
+        (None, Outcome::Denied { reason, .. }) => {
+            log::info!(
+                "consent: scan refused ({}); the window keeps waiting",
+                reason
+            );
+            if request.charge() {
+                return Next::Again; // the loop top shows the hold
+            }
+            request.show("Not accepted. Look straight at the camera, or type your password.");
+            if let Some(r) = request.wait(false) {
+                return Next::End(r);
+            }
+            Next::Again
+        }
+        _ => Next::Finish(g, o),
+    }
+}
+
+/// The verdict a gesture and a face outcome add up to. `password_ok` says
+/// the password in the gesture, if any, was right; `charge` counts a failure.
+fn verdict(
+    gesture: &Option<Gesture>,
+    password_ok: bool,
+    outcome: Outcome,
+    caller: &crate::consent::CallerInfo,
+    elapsed_ms: u64,
+    charge: &mut dyn FnMut(),
+) -> Outcome {
+    if password_ok {
+        return Outcome::Match {
+            score: Some(1.0),
+            frames: 0,
+            elapsed_ms,
+        };
+    }
+    match (gesture, outcome) {
+        // Anything that is not an approval ends as a consent refusal, so
+        // the module ignores it and the terminal password is the floor.
+        (Some(Gesture::Timeout), o @ Outcome::Match { .. }) => {
+            consent_denied(Refusal::NoAnswer, elapsed_of(&o))
+        }
+        // A shake or a dismissal is the answer no: the window had the
+        // password box, so closing it without either is a refusal that
+        // ends the request, not a hand-off to another prompt.
+        (Some(Gesture::Dismissed), o) => refused(caller, Refusal::Dismissed, elapsed_of(&o)),
+        (Some(Gesture::Shaken), o) => refused(caller, Refusal::Shaken, elapsed_of(&o)),
+        (Some(Gesture::Password(_)), o) => {
+            // A face was seen and the password behind it was wrong: it
+            // counts against the same budget as a failed scan.
+            charge();
+            consent_denied(Refusal::WrongPassword, elapsed_of(&o))
+        }
+        (_, o) => o,
+    }
+}
+
 fn elapsed_of(o: &Outcome) -> u64 {
     match o {
         Outcome::Match { elapsed_ms, .. }
@@ -790,5 +871,248 @@ mod lost_after_tests {
         );
         p.enabled = false;
         assert_eq!(lost_after_for(&p, "alice", secure), None);
+    }
+}
+
+#[cfg(test)]
+mod after_scan_tests {
+    use super::super::cooldown::Strikes;
+    use super::*;
+    use crate::consent::{CallerInfo, Secret};
+
+    /// A request that notes what was done to it, over the real cooldown.
+    #[derive(Default)]
+    struct Noted {
+        strikes: Strikes,
+        did: Vec<String>,
+        /// The wait ends the request: the session locked under it.
+        locks: bool,
+    }
+
+    impl Request for Noted {
+        fn charge(&mut self) -> bool {
+            self.did.push("charge".into());
+            let now = Instant::now();
+            self.strikes.charge(now);
+            self.strikes.hold(now).is_some()
+        }
+        fn show(&mut self, message: &str) {
+            self.did.push(format!("show: {}", message));
+        }
+        fn show_waiting(&mut self, message: &str) {
+            self.did.push(format!("show with button: {}", message));
+        }
+        fn wait(&mut self, need_away: bool) -> Option<Round> {
+            self.did.push(format!("wait away={}", need_away));
+            self.locks.then_some(Round::SessionLocked)
+        }
+    }
+
+    fn no_match() -> Outcome {
+        Outcome::NoMatch {
+            score: None,
+            frames: 9,
+            elapsed_ms: 7,
+        }
+    }
+
+    fn matched() -> Outcome {
+        Outcome::Match {
+            score: Some(0.9),
+            frames: 2,
+            elapsed_ms: 7,
+        }
+    }
+
+    fn denied() -> Outcome {
+        Outcome::Denied {
+            reason: "flat".into(),
+            elapsed_ms: 7,
+        }
+    }
+
+    fn no_face() -> Outcome {
+        Outcome::NoFace { elapsed_ms: 7 }
+    }
+
+    fn after(request: &mut Noted, g: Option<Gesture>, o: Outcome, can_leave: bool) -> Next {
+        after_scan(g, o, can_leave, &CallerInfo::default(), 40, request)
+    }
+
+    /// What each scan that keeps the request going does, in order: which
+    /// ones charge a failure, what the card says, and how the wait re-arms.
+    #[test]
+    fn a_scan_that_asks_again_charges_only_a_face_that_failed() {
+        let unclear = Some(Gesture::ConfirmUnclear);
+        let timeout = Some(Gesture::Timeout);
+        let moved = Some(Gesture::Moved);
+        let not_recognised =
+            "show: Face not recognised. Look at the camera, or type your password.";
+        let cases: [(Option<Gesture>, Outcome, &[&str]); 6] = [
+            (
+                None,
+                no_match(),
+                &["charge", not_recognised, "wait away=false"],
+            ),
+            (
+                None,
+                denied(),
+                &["charge", "show: Not accepted. Look straight at the camera, or type your password.", "wait away=false"],
+            ),
+            (None, no_face(), &[not_recognised, "wait away=false"]),
+            (
+                unclear,
+                matched(),
+                &["show: Could not confirm. Face the camera and nod again, or type your password.", "wait away=false"],
+            ),
+            (
+                timeout,
+                matched(),
+                &["show with button: No nod seen. Press Ready to nod and look at the camera, or type your password.", "wait away=true"],
+            ),
+            (moved, matched(), &["show: Look at the camera again, or type your password."]),
+        ];
+        for (g, o, did) in cases {
+            let case = format!("{:?} {:?}", g, o);
+            let mut r = Noted::default();
+            let next = after(&mut r, g.clone(), o.clone(), false);
+            assert!(matches!(next, Next::Again), "{}", case);
+            assert_eq!(r.did, did, "{}", case);
+            // The session locking during the wait ends the round.
+            let mut r = Noted {
+                locks: true,
+                ..Default::default()
+            };
+            let next = after(&mut r, g.clone(), o, false);
+            if g != Some(Gesture::Moved) {
+                assert!(matches!(next, Next::End(Round::SessionLocked)), "{}", case);
+            }
+        }
+    }
+
+    /// The failure that starts a hold goes straight back to the loop top,
+    /// which shows the hold: no card and no wait of its own.
+    #[test]
+    fn the_failure_that_starts_a_hold_does_not_ask_again() {
+        for failed in [no_match(), denied()] {
+            let mut r = Noted::default();
+            for _ in 1..COOLDOWN_FAILURES {
+                after(&mut r, None, failed.clone(), false);
+                assert_eq!(r.did.len(), 3, "{:?}", r.did);
+                r.did.clear();
+            }
+            assert!(matches!(
+                after(&mut r, None, failed.clone(), false),
+                Next::Again
+            ));
+            assert_eq!(r.did, ["charge"], "{:?}", failed);
+        }
+    }
+
+    /// The confirm refusing after the nods is one failure, and the end: the
+    /// verdict that follows does not charge it again.
+    #[test]
+    fn a_refused_confirm_is_charged_once_and_ends_the_request() {
+        let mut r = Noted::default();
+        let failed = Gesture::ConfirmFailed("print".into());
+        let scan = consent_denied(Refusal::NoNod, 7);
+        let Next::Finish(g, o) = after(&mut r, Some(failed.clone()), scan, true) else {
+            panic!("a refused confirm goes to the verdict");
+        };
+        assert_eq!(g, Some(failed));
+        let caller = CallerInfo::default();
+        let o = verdict(&g, false, o, &caller, 50, &mut || {
+            r.charge();
+        });
+        assert_eq!(r.did, ["charge"]);
+        assert_eq!(o, consent_denied(Refusal::Confirm("print".into()), 40));
+    }
+
+    /// The scans that end the round, or go to the verdict, charge nothing.
+    #[test]
+    fn an_answer_or_a_missing_user_is_not_a_failure() {
+        let mut r = Noted::default();
+        for (g, why) in [
+            (Gesture::Gone, Refusal::Gone),
+            (Gesture::NoWindow, Refusal::NoWindow),
+        ] {
+            let Next::End(Round::Done(o)) = after(&mut r, Some(g), no_face(), true) else {
+                panic!("{:?} ends the request", why);
+            };
+            assert_eq!(o, consent_denied(why, 40));
+        }
+        for (g, o) in [(Some(Gesture::FaceLost), matched()), (None, no_face())] {
+            assert!(matches!(
+                after(&mut r, g, o, true),
+                Next::End(Round::FaceLost)
+            ));
+        }
+        let locked = after(&mut r, Some(Gesture::SessionLocked), matched(), true);
+        assert!(matches!(locked, Next::End(Round::SessionLocked)));
+        let password = Gesture::Password(Secret::new("typed".into()));
+        for g in [
+            Gesture::Nodded,
+            Gesture::Shaken,
+            Gesture::Dismissed,
+            password,
+        ] {
+            let Next::Finish(kept, o) = after(&mut r, Some(g.clone()), matched(), true) else {
+                panic!("{:?} goes to the verdict", g);
+            };
+            assert_eq!((kept, o), (Some(g), matched()));
+        }
+        assert!(r.did.is_empty(), "{:?}", r.did);
+    }
+
+    /// Only a wrong password is charged at the verdict, and only a nod or a
+    /// right password approves.
+    #[test]
+    fn the_verdict_charges_a_wrong_password_once_and_nothing_else() {
+        let password = Some(Gesture::Password(Secret::new("typed".into())));
+        let by_password = Outcome::Match {
+            score: Some(1.0),
+            frames: 0,
+            elapsed_ms: 40,
+        };
+        for (gesture, password_ok, face, expected, charges) in [
+            (
+                password.clone(),
+                false,
+                no_face(),
+                consent_denied(Refusal::WrongPassword, 7),
+                1,
+            ),
+            (password.clone(), true, no_face(), by_password, 0),
+            (Some(Gesture::Nodded), false, matched(), matched(), 0),
+            (
+                Some(Gesture::Shaken),
+                false,
+                matched(),
+                consent_denied(Refusal::Shaken, 7),
+                0,
+            ),
+            (
+                Some(Gesture::Dismissed),
+                false,
+                matched(),
+                consent_denied(Refusal::Dismissed, 7),
+                0,
+            ),
+            (
+                Some(Gesture::Timeout),
+                false,
+                matched(),
+                consent_denied(Refusal::NoAnswer, 7),
+                0,
+            ),
+        ] {
+            let mut charged = 0;
+            let caller = CallerInfo::default();
+            let got = verdict(&gesture, password_ok, face, &caller, 40, &mut || {
+                charged += 1
+            });
+            assert_eq!(got, expected, "{:?}", gesture);
+            assert_eq!(charged, charges, "{:?}", gesture);
+        }
     }
 }
