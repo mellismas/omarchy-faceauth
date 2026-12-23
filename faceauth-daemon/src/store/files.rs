@@ -244,9 +244,8 @@ impl Store {
         if !plain.exists() {
             return Ok(None);
         }
-        let text =
-            std::fs::read_to_string(&plain).with_context(|| format!("read {}", plain.display()))?;
-        let t = self.parse(&text, &plain, user)?;
+        let text = std::fs::read(&plain).with_context(|| format!("read {}", plain.display()))?;
+        let t = self.parse(&String::from_utf8_lossy(&text), &plain, user)?;
         if let Some(t) = &t {
             self.seal_plaintext(t, &plain);
         }
@@ -523,7 +522,7 @@ impl Store {
     /// second try.
     pub fn open_for_enrolment(&self, user: &str) -> Result<Option<UserTemplates>> {
         self.check_can_replace(user)?;
-        let opened = match self.load(user) {
+        let opened = match self.load_or_start_over(user) {
             Err(e) if self.is_sealed(user) && is_definitive(&e) => {
                 if let Sealing::Plain(why) = (self.probe)() {
                     bail!("templates for {} are kept, because this machine cannot open a freshly sealed test value either ({}); try again later: {:#}", user, why, e);
@@ -543,10 +542,25 @@ impl Store {
                         aside.display()
                     );
                     // A crash may have left the set in the clear beside it.
-                    self.load(user)
+                    self.load_or_start_over(user)
                 }
                 None => Err(e),
             },
+        }
+    }
+
+    /// `load` for an enrolment: a set in the clear that was read but is not
+    /// one this build understands counts as none, since enrolling again is
+    /// the only way past it. The file stays until the new set is saved.
+    fn load_or_start_over(&self, user: &str) -> Result<Option<UserTemplates>> {
+        let in_the_clear =
+            || !self.is_sealed(user) && self.path_for(user).is_ok_and(|p| p.exists());
+        match self.load(user) {
+            Err(e) if in_the_clear() && is_definitive(&e) => {
+                log::warn!("enrolment for {} starts from nothing: {:#}", user, e);
+                Ok(None)
+            }
+            loaded => loaded,
         }
     }
 
