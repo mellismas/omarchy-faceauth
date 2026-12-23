@@ -2,7 +2,7 @@
 //! prove the capture crate on hardware; enrol, test, doctor follow.
 
 use anyhow::{anyhow, bail, Context, Result};
-use args::{finish, only_flags, opt, user_arg};
+use args::{command_line, finish, only_args, opt, user_arg};
 use cam::{cam_graph, cam_probe};
 use doctor::doctor;
 use enroll::{at_rest_note, enroll_guided};
@@ -27,7 +27,7 @@ mod dev;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  faceauth cam probe\n  faceauth cam graph\n  faceauth auth [--user NAME] [--socket PATH] [--consent]   (asks a running faceauthd; --consent = window + nod)\n  faceauth probe [--user NAME] [--socket PATH]     (one short look: is a face there, and is it likely you? the reply carries likely and the lock screen's cadence, never a score)
+        "usage:\n  faceauth cam probe\n  faceauth cam graph\n  faceauth auth [--user NAME] [--socket PATH] [--consent] [--note TEXT]   (asks a running faceauthd; --consent = window + nod; the window shows this command, note included)\n  faceauth probe [--user NAME] [--socket PATH]     (one short look: is a face there, and is it likely you? the reply carries likely and the lock screen's cadence, never a score)
   faceauth enroll [--user NAME] [--label TEXT] [--start distance]   (root; the walk-through window, the same one Setup > Security > Face opens; --guided is accepted)
   faceauth enroll [--user NAME] [--label TEXT] --terminal [--poses up,down]   (root; the five looks from the terminal, no window)
   faceauth enroll [--user NAME] [--label TEXT] --look [--seconds N] [--count N]   (root; one look, as the camera sees it, no walk-through)
@@ -52,7 +52,7 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .format_timestamp_millis()
         .init();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = command_line()?;
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     // The bring-up and tuning tools exist only in a development build:
     // the package ships none of them (H2).
@@ -65,9 +65,9 @@ fn main() -> Result<()> {
         ["cam", "graph"] => cam_graph(),
         ["enroll", rest @ ..] => {
             // Production path: the daemon owns the camera and the store.
-            let socket =
-                PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
-            let user = user_arg(rest)?;
+            let options = ["--label", "--poses", "--start", "--seconds", "--count"];
+            let forms = ["--guided", "--terminal", "--look"];
+            let (socket, user) = socket_and_user(rest, &options, &forms)?;
             let label = opt(rest, "--label").unwrap_or("enrol");
             if rest.contains(&"--terminal") {
                 let only: Vec<String> = opt(rest, "--poses")
@@ -101,38 +101,34 @@ fn main() -> Result<()> {
             report_enrolled(&o)
         }
         ["templates", "delete", rest @ ..] => {
-            let (socket, user) = socket_and_user(rest)?;
+            let (socket, user) = socket_and_user(rest, &[], &[])?;
             let o = faceauth_daemon::server::delete_templates(&socket, &user)?;
             finish(&o)
         }
-        ["models", "fetch", rest @ ..] => models_fetch(rest),
+        ["models", "fetch", rest @ ..] => {
+            only_args(rest, &["--manifest", "--dir"], &[]).and_then(|()| models_fetch(rest))
+        }
         ["doctor", rest @ ..] => doctor(rest),
         ["enrol-control", word, rest @ ..] => {
             // From the enrolment window: continue, redo or cancel.
-            let (socket, user) = socket_and_user(rest)?;
+            let (socket, user) = socket_and_user(rest, &[], &[])?;
             let o = faceauth_daemon::server::enrol_control(&socket, &user, word)?;
             finish(&o)
         }
         ["probe", rest @ ..] => {
-            let (socket, user) = socket_and_user(rest)?;
+            let (socket, user) = socket_and_user(rest, &[], &[])?;
             let o = faceauth_daemon::server::probe(&socket, &user, Duration::from_secs(5))?;
             finish(&o)
         }
         ["presence", mode @ ("on" | "off"), rest @ ..] => {
             // Root: edit the [presence] keys in the config and restart the service.
-            let cfg_path = opt(rest, "--config")
-                .unwrap_or("/etc/faceauth/config.toml")
-                .to_string();
-            let user = user_arg(rest)?;
+            let (cfg_path, user, away) = watch_args(rest)?;
             // A config that does not parse is not replaced by one that only
             // holds [presence]: the administrator's other keys would go with
             // it. A missing file starts empty (F4).
-            let text = read_config(&cfg_path)?;
-            // Without --away-seconds the saved away times stay, "never"
-            // included.
-            let away = away_flag(opt(rest, "--away-seconds"))?;
-            let edited = presence_edit(&text, &cfg_path, *mode == "on", &user, away)?;
-            write_config_atomically(&cfg_path, &edited)
+            let text = read_config(cfg_path)?;
+            let edited = presence_edit(&text, cfg_path, *mode == "on", &user, away)?;
+            write_config_atomically(cfg_path, &edited)
                 .with_context(|| format!("write {} (run as root)", cfg_path))?;
             let st = std::process::Command::new("/usr/bin/systemctl")
                 .args(["restart", "faceauth.service"])
@@ -162,9 +158,7 @@ fn main() -> Result<()> {
         }
         ["calibrate", rest @ ..] if rest.contains(&"--guided") => {
             // Root: the gesture and everyday rounds in the walk-through window.
-            let socket =
-                PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
-            let user = user_arg(rest)?;
+            let (socket, user) = socket_and_user(rest, &[], &["--guided"])?;
             println!("Tuning gestures for {}: follow the window on your screen. This terminal waits for it.", user);
             let o = faceauth_daemon::server::enrol_session(&socket, &user, "tune", Some("bridge"))?;
             match &o {
@@ -179,20 +173,8 @@ fn main() -> Result<()> {
             }
         }
         ["consent-answer", rest @ ..] => {
-            only_flags(
-                rest,
-                &[
-                    "--socket",
-                    "--user",
-                    "--dismiss",
-                    "--ack",
-                    "--rearm",
-                    "--passwordless",
-                ],
-            )?;
-            let socket =
-                PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
-            let user = user_arg(rest)?;
+            let answers = ["--dismiss", "--ack", "--rearm"];
+            let (socket, user) = socket_and_user(rest, &["--passwordless"], &answers)?;
             // The token came with the window's payload; without it the daemon
             // treats the answer as nobody's. It arrives on stdin, first line,
             // never on the command line (argv is readable and journaled).
@@ -239,30 +221,20 @@ fn main() -> Result<()> {
             faceauth_daemon::consent::wipe_string(&mut token);
             finish(&o)
         }
-        ["presence", "obscured-lock", rest @ ..] => {
-            let keys = obscured_keys(opt(rest, "--default"), opt(rest, "--secure"))?;
-            save_lock_times(rest, &keys, "obscured face lock time")
-        }
+        ["presence", "obscured-lock", rest @ ..] => save_lock_times(
+            rest,
+            &lock_keys(rest, obscured_keys)?,
+            "obscured face lock time",
+        ),
         ["presence", "away-time", rest @ ..] => {
-            let keys = away_keys(opt(rest, "--default"), opt(rest, "--secure"))?;
-            save_lock_times(rest, &keys, "away time")
+            save_lock_times(rest, &lock_keys(rest, away_keys)?, "away time")
         }
         ["presence", "mode", rest @ ..] => {
             // As the watched user, over the socket: no argument reads the
             // mode, "default" or "secure" switches it until the next restart.
             // One JSON line for the shell's toggle; a refusal is one line on
             // stderr and exit 1.
-            let socket =
-                PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
-            let user = user_arg(rest)?;
-            let mode = rest
-                .first()
-                .filter(|a| !a.starts_with("--"))
-                .copied()
-                .unwrap_or("query");
-            if !matches!(mode, "query" | "default" | "secure") {
-                bail!("presence mode: \"default\" or \"secure\" (or nothing, to read it)");
-            }
+            let (mode, socket, user) = mode_args(rest)?;
             match faceauth_daemon::server::presence_mode(&socket, &user, mode) {
                 Ok(faceauth_daemon::auth::Outcome::PresenceMode { mode, watching, .. }) => {
                     println!(
@@ -293,14 +265,14 @@ fn main() -> Result<()> {
             // user is watched, and if so what the watch last decided.
             // Root and the watched user get the decision; anyone else
             // only the mode (H16).
-            let (socket, user) = socket_and_user(rest)?;
+            let (socket, user) = socket_and_user(rest, &[], &[])?;
             let o = faceauth_daemon::server::presence_mode(&socket, &user, "query")?;
             finish(&o)
         }
         ["auth", rest @ ..] => {
-            let socket =
-                PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
-            let user = user_arg(rest)?;
+            // --note is for whoever reads the approval window, which shows
+            // this command: nothing here reads it.
+            let (socket, user) = socket_and_user(rest, &["--note"], &["--consent"])?;
             let t = Instant::now();
             let o = if rest.contains(&"--consent") {
                 faceauth_daemon::server::ask_consent(&socket, &user)?
@@ -318,9 +290,14 @@ fn main() -> Result<()> {
     }
 }
 
-/// `--socket` and `--user`, for a command that takes no other flag.
-fn socket_and_user(rest: &[&str]) -> Result<(PathBuf, String)> {
-    only_flags(rest, &["--socket", "--user"])?;
+/// `--socket` and `--user`, for a command that takes those, `options` and
+/// `switches`.
+fn socket_and_user(
+    rest: &[&str],
+    options: &[&str],
+    switches: &[&str],
+) -> Result<(PathBuf, String)> {
+    only_args(rest, &[&["--socket", "--user"], options].concat(), switches)?;
     let socket = PathBuf::from(opt(rest, "--socket").unwrap_or(faceauth_daemon::config::SOCKET));
     Ok((socket, user_arg(rest)?))
 }
@@ -354,6 +331,41 @@ fn read_config(path: &str) -> Result<String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(e).with_context(|| format!("read {}", path)),
     }
+}
+
+/// The mode `presence mode` is given, or "query" for none, with `--socket`
+/// and `--user`.
+fn mode_args<'a>(rest: &'a [&str]) -> Result<(&'a str, PathBuf, String)> {
+    let (mode, rest) = match rest {
+        [mode, rest @ ..] if !mode.starts_with('-') => (*mode, rest),
+        _ => ("query", rest),
+    };
+    let (socket, user) = socket_and_user(rest, &[], &[])?;
+    if !matches!(mode, "query" | "default" | "secure") {
+        bail!("presence mode: \"default\" or \"secure\" (or nothing, to read it)");
+    }
+    Ok((mode, socket, user))
+}
+
+/// The config file, the user and the away time for `presence on` and `off`.
+/// Without --away-seconds the saved away times stay, "never" included.
+fn watch_args<'a>(rest: &'a [&str]) -> Result<(&'a str, String, Option<f32>)> {
+    only_args(rest, &["--config", "--user", "--away-seconds"], &[])?;
+    let cfg_path = opt(rest, "--config").unwrap_or("/etc/faceauth/config.toml");
+    let away = away_flag(opt(rest, "--away-seconds"))?;
+    Ok((cfg_path, user_arg(rest)?, away))
+}
+
+type LockKeys = Vec<(&'static str, String)>;
+
+/// The config keys `presence obscured-lock` or `presence away-time` sets, as
+/// `keys` makes them from `--default` and `--secure`.
+fn lock_keys(
+    rest: &[&str],
+    keys: fn(Option<&str>, Option<&str>) -> Result<LockKeys>,
+) -> Result<LockKeys> {
+    only_args(rest, &["--config", "--default", "--secure"], &[])?;
+    keys(opt(rest, "--default"), opt(rest, "--secure"))
 }
 
 /// Root: save the lock times in `keys` without touching whether the

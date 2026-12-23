@@ -1,7 +1,7 @@
 //! The argument helpers every subcommand shares, and the exit status a
-//! scripted subcommand returns. A flag a command does not know is refused
-//! rather than ignored, so a misspelt flag never runs the command without
-//! it.
+//! scripted subcommand returns. An argument a command does not know is
+//! refused rather than ignored, so a misspelt one never runs the command
+//! without it.
 
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -49,19 +49,39 @@ fn opt_value<'a>(rest: &'a [&str], key: &str) -> Result<Option<&'a str>> {
     }
 }
 
+/// The value after `key`, once `only_args` has refused a key without one.
+/// The development tools don't call that, so there the key is ignored.
 pub(super) fn opt<'a>(rest: &'a [&str], key: &str) -> Option<&'a str> {
     opt_value(rest, key).ok().flatten()
 }
 
-/// Refuse a flag no subcommand of this name takes: a misspelt `--user`
-/// must not fall through to the default user, and a misspelt `--dismiss`
-/// must not read as a password answer (J23).
-pub(super) fn only_flags(rest: &[&str], allowed: &[&str]) -> Result<()> {
-    if let Some(bad) = rest
-        .iter()
-        .find(|a| a.starts_with("--") && !allowed.contains(a))
-    {
-        bail!("unknown flag {}", bad);
+/// The command line, or an error naming the first argument that is not text.
+pub(super) fn command_line() -> Result<Vec<String>> {
+    std::env::args_os()
+        .skip(1)
+        .map(|a| a.into_string())
+        .collect::<Result<_, _>>()
+        .map_err(|a| anyhow!("the argument {:?} is not text", a))
+}
+
+/// Refuse anything but `options`, each once and with its value, and
+/// `switches`: a misspelt `--user`, or a bare name in its place, must not
+/// fall through to the default user, and a misspelt `--dismiss` must not
+/// read as a password answer (J23).
+pub(super) fn only_args(rest: &[&str], options: &[&str], switches: &[&str]) -> Result<()> {
+    let mut args = rest.iter().enumerate();
+    while let Some((i, a)) = args.next() {
+        if options.contains(a) {
+            opt_value(&rest[i..], a)?;
+            args.next();
+            if rest[..i].contains(a) {
+                bail!("{} is given twice", a);
+            }
+        } else if a.starts_with('-') && !switches.contains(a) {
+            bail!("unknown flag {}", a.escape_debug());
+        } else if !switches.contains(a) {
+            bail!("unexpected argument {:?}", a);
+        }
     }
     Ok(())
 }
@@ -121,9 +141,10 @@ mod arg_tests {
         assert!(opt_value(&["--user", "--dismiss"], "--user").is_err());
         assert!(user_arg(&["--user"]).is_err());
         assert_eq!(user_arg(&["--user", "mike"]).unwrap(), "mike");
-        assert!(only_flags(&["--user", "mike", "--dismis"], &["--user", "--dismiss"]).is_err());
-        assert!(only_flags(&["--user", "mike", "--dismiss"], &["--user", "--dismiss"]).is_ok());
-        assert!(only_flags(&["continue"], &[]).is_ok());
+        let check = |rest: &[&str]| only_args(rest, &["--user"], &["--dismiss"]);
+        assert!(check(&["--user", "mike", "--dismis"]).is_err());
+        assert!(check(&["--user", "mike", "--dismiss"]).is_ok());
+        assert!(check(&["--user", "mike", "bob"]).is_err());
     }
 
     /// J23: the default user is never the literal "user" and never root.
