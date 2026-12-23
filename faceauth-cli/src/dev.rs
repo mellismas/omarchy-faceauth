@@ -364,6 +364,12 @@ impl Loop {
 /// What `--seconds` takes in the tools that count whole seconds.
 const WHOLE_SECONDS: &str = "a whole number of seconds";
 
+/// The number after `--seconds`, in the tools that walk their options.
+fn whole_seconds(given: Option<&&str>) -> Result<u64> {
+    let given = given.ok_or_else(|| anyhow!("--seconds N"))?;
+    number("--seconds", given, WHOLE_SECONDS)
+}
+
 fn cam_test(rest: &[&str]) -> Result<()> {
     let mut seconds = 10u64;
     let mut led = "off";
@@ -373,10 +379,7 @@ fn cam_test(rest: &[&str]) -> Result<()> {
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match *a {
-            "--seconds" => {
-                let given = it.next().ok_or_else(|| anyhow!("--seconds N"))?;
-                seconds = number(a, given, WHOLE_SECONDS)?;
-            }
+            "--seconds" => seconds = whole_seconds(it.next())?,
             "--exposure" => {
                 let given = it.next().ok_or_else(|| anyhow!("--exposure LINES"))?;
                 exposure = Some(number(a, given, "a whole number of lines")?);
@@ -673,10 +676,7 @@ fn engine_live(rest: &[&str]) -> Result<()> {
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match *a {
-            "--seconds" => {
-                let given = it.next().ok_or_else(|| anyhow!("--seconds N"))?;
-                seconds = number(a, given, WHOLE_SECONDS)?;
-            }
+            "--seconds" => seconds = whole_seconds(it.next())?,
             "--led" => led = it.next().ok_or_else(|| anyhow!("--led on|off"))?,
             "--save" => {
                 save = Some(PathBuf::from(
