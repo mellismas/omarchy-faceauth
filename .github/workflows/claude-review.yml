@@ -742,6 +742,7 @@ jobs:
         env:
           EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
           CONTEXT_DIR: ${{ runner.temp }}/claude-review
+          REVIEW_MODEL: claude-opus-5-6
           CLAUDE_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
           set -euo pipefail
@@ -855,7 +856,62 @@ jobs:
                 and all(.[] | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use");
                   (.name | type == "string") and (.name as $n | $ok | index($n) != null))))
           ' "$exec_copy" >/dev/null 2>&1; then
-            echo "::error::The review session did not stay in default permission mode with only Read, Grep, and Glob and no MCP server, so it is not accepted"
+            # Say what broke the rule, in fixed words and plain names only, so
+            # nothing in the transcript can steer the log. The names Claude
+            # asked to use are its own words, which aren't screened yet, so
+            # those show only when they're on this list of known tools.
+            why=$(jq -s -r '
+              def plain: if type == "string" and test("\\A[A-Za-z0-9_.-]{1,60}\\z") and (test("sk-ant-|gh[opsur]_|github_pat_") | not) then (if startswith("mcp__") then "an MCP tool" else . end) else "something unreadable" end;
+              def listed: map(plain) | unique | (.[0:9] | join(", ")) + (if length > 9 then ", and \(length - 9) more" else "" end);
+              ["Read", "Grep", "Glob", "StructuredOutput"] as $ok
+              | ["Agent", "Bash", "Edit", "NotebookEdit", "Skill", "Task", "TodoWrite", "ToolSearch", "WebFetch", "WebSearch", "Write"] as $known
+              | if length != 1 or (.[0] | type != "array" or any(.[]; type != "object")) then "the transcript is not one list of records"
+                else .[0]
+                | [.[] | select(.type == "system" and .subtype == "init")] as $init
+                | [.[] | select(.type == "assistant")] as $said
+                | [ (if $init == [] then "no start was recorded" else empty end),
+                    (if any($init[]; .tools | type != "array") then "a start gave no list of tools" else empty end),
+                    ([$init[] | .tools | arrays | .[]] - $ok | select(. != []) | "it started with other tools: \(listed)"),
+                    (if any($init[]; .mcp_servers | type != "array") then "a start gave no list of MCP servers" else empty end),
+                    ([$init[] | .mcp_servers | arrays | .[]] | select(. != []) | "its starts listed MCP servers: \(length)"),
+                    (if any($init[]; has("permissionMode") | not) then "a start gave no permission mode" else empty end),
+                    ([.[] | select(has("permissionMode")) | .permissionMode | select(. != "default")] | select(. != []) | "another permission mode: \(listed)"),
+                    (if any($said[]; (.message | type != "object") or (.message.content | type != "string" and (type != "array" or any(.[]; type != "object")))) then "a reply had an unknown shape" else empty end),
+                    ([$said[] | .message | objects | .content | arrays | .[] | objects | select(.type == "tool_use") | .name] - $ok | select(. != []) | map(if . as $n | $known | index($n) then . else "a tool not on this list" end) | "it used other tools: \(unique | join(", "))")
+                  ] | join("; ")
+                end
+            ' "$exec_copy" 2>/dev/null) || why=""
+            echo "::error::The review session did not stay in default permission mode with only Read, Grep, and Glob and no MCP server, so it is not accepted. What the check found: ${why:-nothing it can name}"
+            exit 1
+          fi
+          # The review is posted as Opus's, so it has to come from Opus. Claude
+          # Code can move a session to another model, for example when a safety
+          # check stops a request, and the answer would look the same. So:
+          # - every start and reply names the model asked for (REVIEW_MODEL
+          #   above, which a test holds equal to --model)
+          # - nothing else names another one, leaving out user messages, since
+          #   those hold the PR's own text
+          # - nothing reports a fallback
+          # - it replied after a tool answered
+          # - the tally shows it writing, beside nothing but Haiku, the small
+          #   model Claude Code uses for its own chores in every normal review
+          if ! jq -e --arg model "$REVIEW_MODEL" '
+            (map(.type == "user" and any(.message.content[]?; .type? == "tool_result")) | index(true)) as $answered
+            | all(.[] | select(.type == "system" and .subtype == "init"); .model == $model)
+              and all(.[] | select(.type == "assistant"); .message.model == $model)
+              and all(.[] | select(.type != "user" and .type != "result") | .. | objects | select(has("model")); .model == $model)
+              and all(.[]; [.type, .subtype] | tostring | test("fallback"; "i") | not)
+              and $answered != null and any(.[$answered:][]; .type == "assistant")
+              and ([.[] | select(.type == "result") | .modelUsage] | length > 0
+                and all(.[]; type == "object"
+                  and (.[$model].outputTokens? // 0 | type == "number" and . > 0)
+                  and all(keys[]; . == $model or startswith("claude-haiku-"))))
+          ' "$exec_copy" >/dev/null 2>&1; then
+            # Only names shaped like a model's, so nothing in the transcript
+            # can steer the log or show in it.
+            seen=$(jq -r '[.[] | select(.type != "user") | (.model?, .message.model?, (.modelUsage? | objects | keys[])) | strings
+              | if test("\\A(claude-[a-z0-9.-]{1,40}|<synthetic>)\\z") then . else "another name" end] | unique | join(", ")' "$exec_copy" 2>/dev/null) || seen=""
+            echo "::error::The transcript doesn't show $REVIEW_MODEL writing the whole review, so it is not accepted. Models it names: ${seen:-none}"
             exit 1
           fi
           # A long line is excused only when the fetch step recorded the

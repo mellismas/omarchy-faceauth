@@ -101,8 +101,8 @@ except ImportError:  # pragma: no cover - exercised only without PyYAML
     yaml = None  # type: ignore[assignment]
 
 TRIGGERS_SHA256 = "522a7ad662ed9cda3beae1de8bba47bf29dbb53d6df6801a961a2dcf6fbfe332"
-WORKFLOW_SHA256 = "092b12f2b374feb2bf87b3d1f42ba91fd2d5db1571a06de4458fc2b061f5658d"
-REVIEW_JOB_SHA256 = "26b212922ceba7993b4d35bb8bb5d3777a4dd52a70c297d1027afdb8dc3f472f"
+WORKFLOW_SHA256 = "dd0556a7d2d94bf920aa2cb8938cf9184acfb09fe6ac57d7c38f10214ee5bfdf"
+REVIEW_JOB_SHA256 = "abf820ca0b92b2ca227d37baa17a729c00d31fd6e76a499b4ab043a725c651af"
 RESOLVE_JOB_SHA256 = "b2df4e9fe75557d43583bc4968ce87f22576433284db100b943d3b7289aa9c3b"
 SECRETS = re.compile(r"\bsecrets\b", re.IGNORECASE)
 WORKFLOW_TOKEN = re.compile(r"\bsecrets\s*\.\s*github_token\b", re.IGNORECASE)

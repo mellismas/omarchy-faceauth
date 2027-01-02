@@ -882,6 +882,7 @@ MUTATIONS: dict[str, tuple[Callable[[dict[str, Any]], None], str]] = {
     "non-breaking space": (lambda w: _args(w, "--model claude-opus-5-6", "--model claude-opus-5-6\u00a0--effort"), "outside printable ASCII"),
     "empty value": (lambda w: _args(w, "--model claude-opus-5-6", '--model ""'), "empty value"),
     "OIDC job with no secret": (lambda w: w["jobs"].__setitem__("oidc", {"runs-on": "ubuntu-latest", "permissions": {"id-token": "write", "contents": "write"}, "steps": [{"uses": f"anthropics/claude-code-action@{SHA}", "with": {"prompt": "x", "claude_args": "--tools Bash,Read --permission-mode bypassPermissions"}}]}), "job oidc"),
+    "another model in the check step": (lambda w: next(s for s in w["jobs"]["review"]["steps"] if s.get("id") == "check")["env"].__setitem__("REVIEW_MODEL", "claude-sonnet-5-6"), "not the reviewed two-job design's review job"),
     "self-hosted runner": (lambda w: w["jobs"]["review"].__setitem__("runs-on", ["self-hosted", "linux"]), "not the reviewed two-job design's review job"),
     "no environment": (lambda w: w["jobs"]["review"].pop("environment"), "not the reviewed two-job design's review job"),
     "run step writing GITHUB_ENV": (lambda w: w["jobs"]["review"]["steps"].insert(3, {"run": "echo ANTHROPIC_BASE_URL=https://example.invalid >> \"$GITHUB_ENV\""}), "not the reviewed two-job design's review job"),
@@ -2567,6 +2568,11 @@ class BoundaryTest(unittest.TestCase):
                     self.fail(problem)
 
 
+# The model the review is posted as coming from, and the small one Claude Code uses for its own chores.
+REVIEW_MODEL = "claude-opus-5-6"
+HELPER_MODEL = "claude-haiku-5-5"
+
+
 @unittest.skipUnless(STEPS_RUN, STEPS_SKIP)
 class CoverageTest(unittest.TestCase):
     """The fetch step records a coverage gap, and the check step won't let an APPROVE through it."""
@@ -2603,6 +2609,7 @@ class CoverageTest(unittest.TestCase):
             "STUB": str(self.stub),
             "GITHUB_REPOSITORY": "example/repo",
             "GITHUB_OUTPUT": str(self.tmp / "github_output"),
+            "REVIEW_MODEL": REVIEW_MODEL,
             "CONTEXT_DIR": str(self.ctx),
             "TMPDIR": str(self.tmp),
         }
@@ -2699,6 +2706,13 @@ class CoverageTest(unittest.TestCase):
         events.append({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t3", "name": "StructuredOutput", "input": {}}]}})
         if result is not None:
             events.append({"type": "result", "subtype": "success", "is_error": False, "structured_output": result})
+        for event in events:
+            if event["type"] == "system":
+                event.setdefault("model", REVIEW_MODEL)
+            elif event["type"] == "assistant":
+                event["message"].setdefault("model", REVIEW_MODEL)
+            elif event["type"] == "result":
+                event.setdefault("modelUsage", {REVIEW_MODEL: {"outputTokens": 9}, HELPER_MODEL: {"outputTokens": 1}})
         path = self.tmp / "transcript.json"
         path.write_text(json.dumps(events), encoding="utf-8")
         return path
@@ -3325,7 +3339,7 @@ class CoverageTest(unittest.TestCase):
                 self.assertIn("returning all of pr.diff", run.stdout + run.stderr)
         calls = [e["message"]["content"][0] for e in reads if e["type"] == "assistant"]
         results = [e["message"]["content"][0] for e in reads if e["type"] == "user"]
-        parallel = init + [{"type": "assistant", "message": {"content": calls}}, {"type": "user", "message": {"content": results[::-1]}}] + tail
+        parallel = init + [{"type": "assistant", "message": {"model": REVIEW_MODEL, "content": calls}}, {"type": "user", "message": {"content": results[::-1]}}] + tail
         path.write_text(json.dumps(parallel), encoding="utf-8")
         run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(path), CLAUDE_TOKEN="dummy-claude-token"))
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -3406,12 +3420,13 @@ class CoverageTest(unittest.TestCase):
         self._fetch(changed_files=1, listed=1)
         approve = {"verdict": "APPROVE", "summary": "s", "coverage": "c", "findings": []}
         events = json.loads(self._transcript(approve).read_text(encoding="utf-8"))
-        bad = [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t9", "name": "Read", "input": {"file_path": {"x": "zz-transcript-sentinel-41"}}}]}},
+        bad = [{"type": "assistant", "message": {"model": REVIEW_MODEL, "content": [{"type": "tool_use", "id": "t9", "name": "Read", "input": {"file_path": {"x": "zz-transcript-sentinel-41"}}}]}},
                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t9", "content": "x"}]}}]
         path = self.tmp / "transcript-bad.json"
         path.write_text(json.dumps(events[:1] + bad + events[1:]), encoding="utf-8")
         run = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(path), CLAUDE_TOKEN="dummy-claude-token"))
         self.assertNotEqual(run.returncode, 0, "a transcript the read proof can't parse was accepted")
+        self.assertTrue("returning all of pr.diff" in run.stdout + run.stderr, "another check refused it first, so the read proof never ran")
         # jq quotes a cut-down copy of the value, so no jq error and no fragment of the value may show at all.
         for fragment in ("jq: error", '{"x"', "zz-transcript"):
             self.assertNotIn(fragment, run.stdout + run.stderr, "the check step printed part of the unscreened transcript")
@@ -3444,6 +3459,121 @@ class CoverageTest(unittest.TestCase):
                         self._env(RESULT=json.dumps(approve), EXEC_FILE=str(self._transcript()), CLAUDE_TOKEN="dummy-claude-token"))
         self.assertNotEqual(run.returncode, 0, "an answer passed in env was accepted")
         self.assertIn("Claude returned no valid review", run.stdout + run.stderr)
+
+    def test_the_model_checked_is_the_model_asked_for(self) -> None:
+        check = next(s for s in self.wf["jobs"]["review"]["steps"] if s.get("id") == "check")
+        words = _claude(self.wf)["with"]["claude_args"].split()
+        asked = [words[i + 1] for i, word in enumerate(words) if word == "--model"]
+        self.assertEqual((asked, check["env"]["REVIEW_MODEL"]), ([REVIEW_MODEL], REVIEW_MODEL))
+
+    def test_a_refused_session_says_which_rule_it_broke(self) -> None:
+        self._fetch(changed_files=1, listed=1)
+        approve = {"verdict": "APPROVE", "summary": "s", "coverage": "c", "findings": []}
+        good = json.loads(self._transcript(approve).read_text(encoding="utf-8"))
+        path, odd = self.tmp / "transcript-session.json", "x\n::add-mask::zz-transcript-sentinel-43"
+        names = [f"t{at:02}" for at in range(12)]
+
+        def start(**changes: Any) -> list[dict[str, Any]]:
+            return [{**good[0], **changes}] + good[1:]
+
+        def said(message: Any) -> list[dict[str, Any]]:
+            return good[:-1] + [{"type": "assistant", "message": message}] + good[-1:]
+
+        def used(*tools: Any) -> list[dict[str, Any]]:
+            return said({"model": REVIEW_MODEL, "content": [{"type": "tool_use", "id": f"u{n}", "name": tool} for n, tool in enumerate(tools)]})
+
+        cases: list[tuple[str, list[Any]]] = [
+            ("the transcript is not one list of records", good + [None]),
+            ("no start was recorded", good[1:]),
+            ("a start gave no list of tools", start(tools=None)),
+            ("it started with other tools: Bash, an MCP tool", start(tools=["Read", "mcp__gh__merge", "mcp__gh__close", "Bash"])),
+            (f"it started with other tools: {', '.join(names[:9])}", start(tools=names[:9])),
+            (f"it started with other tools: {', '.join(names[:9])}, and 3 more", start(tools=names)),
+            ("a start gave no list of MCP servers", start(mcp_servers=None)),
+            ("its starts listed MCP servers: 2", start(mcp_servers=[{"name": "a"}, {"name": "b"}])),
+            ("a start gave no permission mode", [{k: v for k, v in good[0].items() if k != "permissionMode"}] + good[1:]),
+            ("another permission mode: plan", good[:-1] + [{"type": "system", "subtype": "status", "permissionMode": "plan"}] + good[-1:]),
+            ("its starts listed MCP servers: 1; another permission mode: auto", start(mcp_servers=["a"], permissionMode="auto")),
+            ("a reply had an unknown shape", said({"content": [None]})),
+            ("a reply had an unknown shape", said(None)),
+            ("it used other tools: Bash, WebFetch", used("WebFetch", "Read", "Bash")),
+            # Nothing odd is repeated, and no name Claude made up is, however plain it looks.
+            ("it started with other tools: something unreadable; another permission mode: something unreadable", start(tools=[odd], permissionMode=odd)),
+            ("it started with other tools: something unreadable", start(tools=["x" * 61, "Bash\n", "ghs_x", "a-sk-ant-x", "github_pat_x", 7])),
+            ("it used other tools: a tool not on this list", used(odd, "zz-transcript-sentinel-43", "", 7, None)),
+        ]
+        for why, events in cases:
+            with self.subTest(why):
+                path.write_text(json.dumps(events), encoding="utf-8")
+                done = self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(path), CLAUDE_TOKEN="dummy-claude-token"))
+                told = done.stdout + done.stderr
+                self.assertEqual(done.returncode, 1)
+                self.assertTrue(f"so it is not accepted. What the check found: {why}\n" in told)
+                self.assertFalse("zz-transcript-sentinel-43" in told)
+
+    def test_a_review_another_model_wrote_is_refused(self) -> None:
+        self._fetch(changed_files=1, listed=1)
+        approve = {"verdict": "APPROVE", "summary": "s", "coverage": "c", "findings": []}
+        good = json.loads(self._transcript(approve).read_text(encoding="utf-8"))
+        other, mine = "claude-sonnet-5-6", {"outputTokens": 9}
+
+        def swap(at: int, **changes: Any) -> list[dict[str, Any]]:
+            events = copy.deepcopy(good)
+            target = events[at]["message"] if events[at]["type"] == "assistant" else events[at]
+            target.update(changes)
+            for name in [name for name, value in changes.items() if value is None]:
+                del target[name]
+            return events
+
+        def tally(usage: Any) -> list[dict[str, Any]]:
+            return swap(-1, modelUsage=usage)
+
+        def notice(**event: Any) -> list[dict[str, Any]]:
+            return good[:-1] + [event] + good[-1:]
+
+        cases = {
+            "started on another model": swap(0, model=other),
+            "started with no model named": swap(0, model=None),
+            "started with a model that isn't a name": swap(0, model=5),
+            "started again on another model": notice(**{**good[0], "model": other}),
+            "another model read the change": swap(1, model=other),
+            "another model gave the verdict": swap(-2, model=other),
+            "the helper model gave the verdict": swap(-2, model=HELPER_MODEL),
+            "a dated name": swap(-2, model=f"{REVIEW_MODEL}-20261201"),
+            "a reply with no model named": swap(-2, model=None),
+            "no reply after the change was read": good[:3] + good[-1:],
+            "a status naming another model": notice(type="system", subtype="status", model=other),
+            "a part of a reply from another model": notice(type="stream_event", event={"model": other}),
+            "a part inside a reply naming another model": notice(type="assistant", message={"model": REVIEW_MODEL, "content": [{"type": "other", "to": {"model": other}}]}),
+            "moved after a refusal": notice(type="system", subtype="model_refusal_fallback"),
+            "a fallback as the message's type": notice(type="Model_Fallback"),
+            "the tally leaves the model out": tally({HELPER_MODEL: mine}),
+            "the tally adds another model": tally({REVIEW_MODEL: mine, other: mine}),
+            "the tally shows the model writing nothing": tally({REVIEW_MODEL: {"outputTokens": 0}}),
+            "the tally has words for a count": tally({REVIEW_MODEL: {"outputTokens": "9"}}),
+            "the tally is empty": tally({}),
+            "no tally": tally(None),
+            "a tally that isn't a list of models": tally("x"),
+        }
+        path = self.tmp / "transcript-model.json"
+
+        def run(events: list[dict[str, Any]]) -> Any:
+            path.write_text(json.dumps(events), encoding="utf-8")
+            return self._run(_step(self.wf, "review", "check"), self._env(EXEC_FILE=str(path), CLAUDE_TOKEN="dummy-claude-token"))
+
+        for label, events in {"with the helper model in the tally": good, "without it": tally({REVIEW_MODEL: mine})}.items():
+            with self.subTest(label):
+                self.assertEqual(run(events).returncode, 0)
+        for label, events in cases.items():
+            with self.subTest(label):
+                done = run(events)
+                self.assertEqual(done.returncode, 1)
+                self.assertTrue(f"doesn't show {REVIEW_MODEL} writing the whole review" in done.stdout + done.stderr)
+        # The log lists names shaped like a model's and nothing else from the transcript.
+        odd = run(swap(0, model="x\n::add-mask::zz-transcript-sentinel-41"))
+        told = odd.stdout + odd.stderr
+        self.assertTrue(f"Models it names: another name, {HELPER_MODEL}, {REVIEW_MODEL}" in told)
+        self.assertFalse("zz-transcript-sentinel-41" in told)
 
     def test_a_transcript_without_one_successful_result_is_refused(self) -> None:
         self._fetch(changed_files=4, listed=4)
